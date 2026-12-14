@@ -214,7 +214,8 @@
       plateau: { x: bx, y: by }, plaque: { largeur: W, hauteur: H, epaisseur: r.epaisseur },
       caracteres_par_ligne: caracteres, lignes_par_plaque: lignes, cellules_par_plaque: caracteres * lignes,
       tient_sur_plateau: tient && !erreur, tourner_90: tourner,
-      espace_libre_mm: tient ? Math.max(0, Math.min(fx - W, fy - H) / 2) : 0,
+      // marge réelle de chaque côté, plaquette centrée : (plateau − plaque) / 2 (plaque tournée si besoin)
+      espace_libre_mm: tient ? Math.max(0, tourner ? Math.min(bx - H, by - W) / 2 : Math.min(bx - W, by - H) / 2) : 0,
       avertissements: av, erreur,
     };
   }

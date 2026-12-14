@@ -378,3 +378,383 @@ def test_import_en_erreur_ne_touche_pas_au_chapitre_existant(donnees):
     assert importer("vide.txt", b"   ", chapitre="1").status_code == 422
     assert atelier(donnees)["chapitres"]["1"]["titre"] == "Bon titre"
     assert [p.name for p in (donnees / "cours").iterdir()] == ["1.txt"]
+
+
+# ======================================================================
+# Réglages (§ 2.1, 2.2 et 4.3 à 4.8)
+# ======================================================================
+CHAMPS_CONTRAT = [
+    "imprimante", "plateau_x", "plateau_y", "diametre_buse", "debit", "largeur", "hauteur",
+    "epaisseur", "taille_auto", "marge", "marge_plateau", "entete", "pied", "encoche",
+    "trous_reliure", "rayon_coins", "diametre_point", "hauteur_point", "ecart_points",
+    "pas_cellule", "pas_ligne", "forme_point", "table_braille", "materiau", "minutes_par_plaque",
+    "prix_kg_fcfa", "transcription", "application",
+]
+ORIGINE = {
+    "imprimante": "inconnue", "plateau_x": 0, "plateau_y": 0, "diametre_buse": 0.4, "debit": 0,
+    "largeur": 170, "hauteur": 170, "epaisseur": 3, "taille_auto": False, "marge": 10,
+    "marge_plateau": 0, "entete": 20, "pied": 15, "encoche": 15, "trous_reliure": 0,
+    "rayon_coins": 0, "diametre_point": 1.6, "hauteur_point": 0.8, "ecart_points": 2.5,
+    "pas_cellule": 6, "pas_ligne": 10, "forme_point": "dome", "table_braille": "fr-bfu-comp6.utb",
+    "materiau": "PLA", "minutes_par_plaque": 0, "prix_kg_fcfa": 20000, "transcription": True,
+    "application": {"nom_imprimante": "", "dossier_sortie": ""},
+}
+PERSO_200 = {"imprimante": "perso", "plateau_x": 200, "plateau_y": 200}
+CHAMPS_MEP = {"plateau", "plaque", "caracteres_par_ligne", "lignes_par_plaque",
+              "cellules_par_plaque", "tient_sur_plateau", "tourner_90", "espace_libre_mm",
+              "avertissements", "erreur"}
+
+
+def fichier_ini(donnees):
+    return donnees / "reglages_plaques.ini"
+
+
+def envoyer_ini(nom, contenu):
+    if isinstance(contenu, str):
+        contenu = contenu.encode("utf-8")
+    return client.post("/api/reglages/ini", files={"fichier": (nom, contenu)})
+
+
+def test_champs_du_moteur_tous_dans_le_contrat():
+    """Si le moteur gagne un réglage, ce test rappelle de l'ajouter au contrat et au serveur."""
+    import braille_plates as bp
+    from dataclasses import fields
+    moteur = {f.name for f in fields(bp.Config)} - {"plaques"}
+    assert moteur <= set(CHAMPS_CONTRAT)
+
+
+# ---------------------------------------------------------------- 4.3
+def test_get_reglages_valeurs_d_origine(donnees):
+    r = client.get("/api/reglages")
+    assert r.status_code == 200
+    assert r.json() == ORIGINE
+    assert list(r.json()) == CHAMPS_CONTRAT                 # même ordre que le contrat
+    assert not fichier_ini(donnees).exists()                # lire n'écrit rien
+
+
+def test_get_reglages_lit_le_ini_enregistre(donnees):
+    import braille_plates as bp
+    donnees.mkdir(parents=True, exist_ok=True)
+    bp.write_config(fichier_ini(donnees), bp.Config(imprimante="ender3", largeur=150, materiau="PETG"))
+    with open(fichier_ini(donnees), "a", encoding="utf-8") as f:
+        f.write("\n[finitions]\ntrous_reliure = 5\nrayon_coins = 3\n"
+                "\n[application]\nnom_imprimante = Salle 104 (100 %)\n")
+    r = client.get("/api/reglages").json()
+    assert (r["imprimante"], r["largeur"], r["materiau"]) == ("ender3", 150, "PETG")
+    assert (r["trous_reliure"], r["rayon_coins"]) == (5, 3)
+    assert r["application"] == {"nom_imprimante": "Salle 104 (100 %)", "dossier_sortie": ""}
+
+
+def test_get_reglages_ini_abime_retombe_sur_l_origine(donnees):
+    donnees.mkdir(parents=True, exist_ok=True)
+    fichier_ini(donnees).write_text("n'importe quoi", encoding="utf-8")
+    assert client.get("/api/reglages").json() == ORIGINE
+
+
+# ---------------------------------------------------------------- 4.4
+def test_put_reglages_enregistre_et_renvoie_l_objet(donnees):
+    envoi = {**ORIGINE, **PERSO_200, "largeur": 150, "hauteur": 160, "materiau": "PETG",
+             "trous_reliure": 5, "rayon_coins": 3, "minutes_par_plaque": 264,
+             "transcription": False, "forme_point": "cylindre",
+             "application": {"nom_imprimante": "Imprimante de l’école", "dossier_sortie": "D:/plaques"}}
+    r = client.put("/api/reglages", json=envoi)
+    assert r.status_code == 200, r.text
+    assert r.json() == envoi
+    assert client.get("/api/reglages").json() == envoi        # relu depuis reglages_plaques.ini
+    texte = fichier_ini(donnees).read_text(encoding="utf-8")
+    assert "largeur = 150.0" in texte and "[finitions]" in texte and "[application]" in texte
+    assert "nom_imprimante = Imprimante de l’école" in texte
+
+
+def test_put_reglages_champs_absents_valeurs_d_origine_et_champs_inconnus_ignores():
+    r = client.put("/api/reglages", json={"largeur": "150,5", "inconnu": 1, "plaques": "1-2"})
+    assert r.status_code == 200
+    assert r.json() == {**ORIGINE, "largeur": 150.5}          # "150,5" accepté, "plaques" ignoré
+
+
+def test_put_reglages_met_a_jour_etat():
+    client.put("/api/reglages", json={**PERSO_200, "materiau": "ABS",
+                                      "application": {"nom_imprimante": "Imprimante de l’école"}})
+    assert client.get("/api/etat").json()["configuration_active"] == {
+        "nom_imprimante": "Imprimante de l’école", "plateau_x": 200, "plateau_y": 200, "materiau": "ABS"}
+
+
+def test_put_erreur_plaque_hors_plateau(donnees):
+    r = client.put("/api/reglages", json={**PERSO_200, "largeur": 300, "hauteur": 300})
+    verifier_erreur(r, 422, "PLAQUE_HORS_PLATEAU", "largeur",
+                    "La plaque 300 × 300 mm ne tient pas sur le plateau 200 × 200 mm. "
+                    "Réduisez la taille ou cochez « Plus grande plaquette possible ».")
+    assert not fichier_ini(donnees).exists()                  # rien d'enregistré
+
+
+def test_put_erreur_plaque_trop_petite():
+    r = client.put("/api/reglages", json={**PERSO_200, "largeur": 30, "hauteur": 30})
+    verifier_erreur(r, 422, "PLAQUE_TROP_PETITE", "largeur",
+                    "Plaque trop petite : 1 cellule × 0 ligne. Agrandissez la plaque ou réduisez les marges.")
+
+
+def test_put_erreur_plateau_manquant():
+    r = client.put("/api/reglages", json={"imprimante": "perso"})
+    verifier_erreur(r, 400, "PLATEAU_MANQUANT", "plateau_x",
+                    "Indiquez la largeur et la profondeur du plateau.")
+
+
+def test_put_erreur_imprimante_inconnue():
+    r = client.put("/api/reglages", json={"imprimante": "grille_pain", "largeur": 999})
+    verifier_erreur(r, 400, "IMPRIMANTE_INCONNUE", "imprimante", "Imprimante inconnue : grille_pain")
+
+
+def test_put_erreur_materiau_inconnu():
+    r = client.put("/api/reglages", json={"materiau": "BOIS"})
+    verifier_erreur(r, 400, "MATERIAU_INCONNU", "materiau",
+                    "Matériau inconnu : BOIS (choix : PLA, PETG, ABS, ASA, TPU)")
+
+
+@pytest.mark.parametrize("corps, champ", [
+    ({"largeur": "abc"}, "largeur"),
+    ({"taille_auto": None, "marge": [1]}, "marge"),
+    ({"pas_cellule": 0}, "pas_cellule"),            # le moteur bouclerait sans fin
+    ({"pas_ligne": -3}, "pas_ligne"),
+    ({"largeur": 1e9}, "largeur"),                  # le moteur y passerait des heures
+    ({"forme_point": "pyramide"}, "forme_point"),
+])
+def test_put_erreur_reglage_invalide(corps, champ, donnees):
+    r = client.put("/api/reglages", json=corps)
+    verifier_erreur(r, 400, "REGLAGE_INVALIDE", champ)
+    assert not fichier_ini(donnees).exists()
+
+
+def test_put_erreur_valeur_non_finie():
+    r = client.put("/api/reglages", content='{"largeur": NaN}',
+                   headers={"Content-Type": "application/json"})
+    verifier_erreur(r, 400, "REGLAGE_INVALIDE", "largeur")
+
+
+def test_put_erreur_corps_qui_n_est_pas_un_objet():
+    r = client.put("/api/reglages")
+    verifier_erreur(r, 400, "REGLAGE_INVALIDE", None)
+
+
+def test_put_l_erreur_imprimante_passe_avant_l_erreur_de_plaque():
+    r = client.put("/api/reglages", json={"imprimante": "x", "largeur": 999})
+    verifier_erreur(r, 400, "IMPRIMANTE_INCONNUE", "imprimante")
+
+
+# ---------------------------------------------------------------- 4.5
+def test_reinitialiser_apres_un_enregistrement(donnees):
+    client.put("/api/reglages", json={**PERSO_200, "largeur": 150, "trous_reliure": 5,
+                                      "application": {"nom_imprimante": "X"}})
+    r = client.post("/api/reglages/reinitialiser")
+    assert r.status_code == 200
+    assert r.json() == ORIGINE
+    assert client.get("/api/reglages").json() == ORIGINE
+    texte = fichier_ini(donnees).read_text(encoding="utf-8")                       # .ini réécrit
+    assert "largeur = 170" in texte and "largeur = 150" not in texte and "trous_reliure = 0" in texte
+
+
+def test_reinitialiser_sans_fichier_existant(donnees):
+    assert client.post("/api/reglages/reinitialiser").json() == ORIGINE
+    assert fichier_ini(donnees).is_file()
+
+
+# ---------------------------------------------------------------- 4.6
+def test_verifier_exemple_du_contrat():
+    r = client.post("/api/reglages/verifier", json=PERSO_200)
+    assert r.status_code == 200
+    assert r.json() == {
+        "plateau": {"x": 200, "y": 200},
+        "plaque": {"largeur": 170, "hauteur": 170, "epaisseur": 3},
+        "caracteres_par_ligne": 25, "lignes_par_plaque": 11, "cellules_par_plaque": 275,
+        "tient_sur_plateau": True, "tourner_90": False, "espace_libre_mm": 15,
+        "avertissements": [], "erreur": None,
+    }
+
+
+def test_verifier_ne_modifie_rien(donnees):
+    client.post("/api/reglages/verifier", json={**PERSO_200, "largeur": 150})
+    assert not fichier_ini(donnees).exists()
+    assert client.get("/api/reglages").json() == ORIGINE
+
+
+def test_verifier_plaque_hors_plateau_reste_un_200():
+    r = client.post("/api/reglages/verifier", json={**PERSO_200, "largeur": 300, "hauteur": 300})
+    assert r.status_code == 200
+    d = r.json()
+    assert set(d) == CHAMPS_MEP
+    assert d["tient_sur_plateau"] is False
+    assert d["erreur"] == {
+        "code": "PLAQUE_HORS_PLATEAU", "champ": "largeur",
+        "message": "La plaque 300 × 300 mm ne tient pas sur le plateau 200 × 200 mm. "
+                   "Réduisez la taille ou cochez « Plus grande plaquette possible »."}
+    assert d["plaque"]["largeur"] == 300 and d["espace_libre_mm"] == 0
+
+
+def test_verifier_message_hors_plateau_mentionne_l_espace_libre_demande():
+    d = client.post("/api/reglages/verifier",
+                    json={**PERSO_200, "largeur": 200, "hauteur": 200, "marge_plateau": 5}).json()
+    assert "(en laissant 5 mm d’espace libre autour)" in d["erreur"]["message"]
+
+
+def test_verifier_plaque_trop_petite_reste_un_200():
+    d = client.post("/api/reglages/verifier", json={**PERSO_200, "largeur": 30, "hauteur": 30}).json()
+    assert d["tient_sur_plateau"] is False
+    assert d["erreur"]["code"] == "PLAQUE_TROP_PETITE" and d["erreur"]["champ"] == "largeur"
+    assert (d["caracteres_par_ligne"], d["lignes_par_plaque"]) == (1, 0)
+
+
+def test_verifier_taille_auto():
+    d = client.post("/api/reglages/verifier", json={**PERSO_200, "taille_auto": True}).json()
+    assert d["plaque"] == {"largeur": 190, "hauteur": 190, "epaisseur": 3}
+    assert d["tient_sur_plateau"] is True and d["espace_libre_mm"] == 5
+
+
+def test_verifier_espace_libre_est_la_marge_reelle_de_chaque_cote():
+    """E5 : « Marge de 15 mm par côté avec la plaquette centrée » = (plateau − plaque) / 2."""
+    def libre(**r):
+        return client.post("/api/reglages/verifier", json={**PERSO_200, **r}).json()["espace_libre_mm"]
+    assert libre() == 15
+    assert libre(marge_plateau=5) == 15                       # l'espace demandé ne change pas la marge réelle
+    assert libre(largeur=180, hauteur=160) == 10              # le côté le plus serré décide
+    assert libre(largeur=171) == 14.5
+    assert client.post("/api/reglages/verifier", json={
+        "imprimante": "perso", "plateau_x": 180, "plateau_y": 200,
+        "largeur": 190, "hauteur": 170}).json()["espace_libre_mm"] == 5   # plaque tournée : (180-170)/2
+
+
+def test_verifier_plaque_a_tourner():
+    d = client.post("/api/reglages/verifier", json={
+        "imprimante": "perso", "plateau_x": 180, "plateau_y": 200, "largeur": 190, "hauteur": 170}).json()
+    assert d["tient_sur_plateau"] is True and d["tourner_90"] is True
+    assert d["avertissements"] == [
+        "La plaque ne tient que tournée de 90° : tournez-la dans le logiciel de découpe (trancheur)."]
+
+
+def test_verifier_avertissements_avec_accents():
+    d = client.post("/api/reglages/verifier", json={
+        **PERSO_200, "diametre_point": 3, "epaisseur": 1, "materiau": "TPU"}).json()
+    assert d["avertissements"] == [
+        "diametre_point = 3 mm est hors de la plage usuelle (1.2 à 1.9 mm) : lecture au doigt difficile.",
+        "Points trop rapprochés : ils risquent de se coller à l’impression.",
+        "Cellules trop rapprochées : le lecteur confondra les lettres.",
+        "Épaisseur < 1,5 mm : la plaque risque de se tordre ou de casser.",
+        "Déconseillé : trop souple, les points s’écrasent.",
+    ]
+
+
+def test_verifier_avertissement_peu_de_caracteres_par_ligne():
+    d = client.post("/api/reglages/verifier", json={**PERSO_200, "largeur": 100, "hauteur": 100}).json()
+    assert any(a.startswith("Seulement ") and "caractères par ligne" in a and "coupés" in a
+               for a in d["avertissements"])
+
+
+def test_verifier_erreur_plateau_manquant():
+    r = client.post("/api/reglages/verifier", json={"imprimante": "perso"})
+    verifier_erreur(r, 400, "PLATEAU_MANQUANT", "plateau_x")
+
+
+def test_verifier_erreur_imprimante_inconnue():
+    r = client.post("/api/reglages/verifier", json={"imprimante": "inconnue_du_contrat"})
+    verifier_erreur(r, 400, "IMPRIMANTE_INCONNUE", "imprimante")
+
+
+def test_verifier_erreur_materiau_inconnu():
+    r = client.post("/api/reglages/verifier", json={"materiau": "BOIS"})
+    verifier_erreur(r, 400, "MATERIAU_INCONNU", "materiau")
+
+
+def test_verifier_erreur_valeur_qui_bloquerait_le_moteur():
+    r = client.post("/api/reglages/verifier", json={"pas_cellule": 0})   # champ vidé dans le formulaire
+    verifier_erreur(r, 400, "REGLAGE_INVALIDE", "pas_cellule")
+
+
+# ---------------------------------------------------------------- 4.7
+def ini_de_test():
+    import braille_plates as bp
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "r.ini"
+        bp.write_config(p, bp.Config(imprimante="perso", plateau_x=200, plateau_y=210, largeur=160))
+        return p.read_text(encoding="utf-8")
+
+
+def test_import_ini(donnees):
+    texte = ini_de_test() + "\n[finitions]\ntrous_reliure = 5\n\n[application]\nnom_imprimante = Atelier\n"
+    r = envoyer_ini("mes_reglages.ini", texte)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert list(d) == CHAMPS_CONTRAT
+    assert (d["imprimante"], d["plateau_x"], d["plateau_y"], d["largeur"]) == ("perso", 200, 210, 160)
+    assert (d["trous_reliure"], d["rayon_coins"]) == (5, 0)
+    assert d["application"] == {"nom_imprimante": "Atelier", "dossier_sortie": ""}
+    # lu mais pas enregistré
+    assert not fichier_ini(donnees).exists()
+    assert client.get("/api/reglages").json() == ORIGINE
+
+
+def test_import_ini_partiel_et_extension_en_majuscules():
+    d = envoyer_ini("REGLAGES.INI", "[plaque]\nlargeur = 120\n").json()
+    assert d == {**ORIGINE, "largeur": 120}
+
+
+def test_import_ini_enregistre_par_le_bloc_notes():
+    texte = "[application]\nnom_imprimante = Imprimante de l’école\n".encode("cp1252")
+    assert envoyer_ini("r.ini", texte).json()["application"]["nom_imprimante"] == "Imprimante de l’école"
+
+
+def test_import_ini_erreur_format_non_pris_en_charge():
+    r = envoyer_ini("reglages.txt", "[plaque]\nlargeur = 120\n")
+    verifier_erreur(r, 400, "FORMAT_NON_PRIS_EN_CHARGE", "fichier", "Choisissez un fichier de réglages .ini.")
+
+
+def test_import_ini_erreur_fichier_manquant():
+    verifier_erreur(client.post("/api/reglages/ini"), 400, "FICHIER_MANQUANT", "fichier")
+
+
+def test_import_ini_erreur_parametre_inconnu():
+    r = envoyer_ini("reglages.ini", "[plaque]\nlargeur = 120\nxxx = 3\n")
+    verifier_erreur(r, 400, "PARAMETRE_INCONNU", None,
+                    "reglages.ini : paramètre inconnu 'xxx' (section [plaque])")
+
+
+@pytest.mark.parametrize("section, cle", [("application", "couleur"), ("finitions", "epaisseur_trou")])
+def test_import_ini_erreur_parametre_inconnu_dans_une_section_du_serveur(section, cle):
+    r = envoyer_ini("r.ini", f"[{section}]\n{cle} = 1\n")
+    verifier_erreur(r, 400, "PARAMETRE_INCONNU", None,
+                    f"r.ini : paramètre inconnu '{cle}' (section [{section}])")
+
+
+@pytest.mark.parametrize("texte", ["[plaque]\nlargeur = beaucoup\n", "[finitions]\ntrous_reliure = grand\n",
+                                   "pas de section\nlargeur = 3\n"])
+def test_import_ini_erreur_reglage_invalide(texte):
+    r = envoyer_ini("r.ini", texte)
+    assert r.status_code == 400
+    assert r.json()["detail"]["code"] == "REGLAGE_INVALIDE"
+    assert r.json()["detail"]["message"].startswith("r.ini : ")
+
+
+# ---------------------------------------------------------------- 4.8
+def test_export_ini_sans_fichier_enregistre():
+    r = client.get("/api/reglages/ini")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    assert r.headers["content-disposition"] == 'attachment; filename="reglages_plaques.ini"'
+    for attendu in ("[imprimante]", "[plaque]", "[braille]", "[impression]", "[finitions]",
+                    "[application]", "largeur = 170", "# largeur de la plaque en mm"):
+        assert attendu in r.text
+
+
+def test_export_ini_renvoie_le_fichier_enregistre(donnees):
+    client.put("/api/reglages", json={**PERSO_200, "largeur": 150})
+    r = client.get("/api/reglages/ini")
+    assert r.text == fichier_ini(donnees).read_text(encoding="utf-8")
+    assert "largeur = 150.0" in r.text
+
+
+def test_export_puis_import_redonne_les_memes_reglages():
+    envoi = {**ORIGINE, **PERSO_200, "largeur": 150.5, "materiau": "ASA", "trous_reliure": 5,
+             "rayon_coins": 3, "taille_auto": True, "forme_point": "cylindre",
+             "application": {"nom_imprimante": "Imprimante de l’école", "dossier_sortie": "D:/plaques"}}
+    assert client.put("/api/reglages", json=envoi).status_code == 200
+    exporte = client.get("/api/reglages/ini").text
+    assert envoyer_ini("reglages_plaques.ini", exporte).json() == envoi
