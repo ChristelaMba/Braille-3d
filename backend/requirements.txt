@@ -1,0 +1,17 @@
+﻿numpy
+trimesh
+shapely
+manifold3d
+mapbox_earcut
+# serveur
+fastapi
+uvicorn
+httpx   # client de test FastAPI
+# lecture des cours
+pypdf          # .pdf
+python-docx    # .docx
+# facultatif :
+# liblouis      (traduction braille officielle ; sinon traduction integree)
+
+# developpement (tests) :
+pytest
