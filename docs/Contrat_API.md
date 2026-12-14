@@ -56,6 +56,8 @@ En cas d'erreur, le serveur renvoie un code HTTP ≥ 400 et ce corps (c'est le f
 - `message` : phrase en français, **à afficher telle quelle** (les textes viennent des maquettes).
 - `champ` : nom du champ concerné, ou `null`. Le front affiche le message **à côté de ce champ** (consigne d'accessibilité des maquettes).
 
+Une adresse `/api/...` qui n'existe pas, ou une méthode qui n'existe pas pour cette adresse, donne `404 ROUTE_INCONNUE` (« Cette adresse de l’API n’existe pas. », `champ` `null`), jamais le texte brut de FastAPI. Les autres adresses (pages du front) gardent la réponse standard du serveur.
+
 Un corps JSON qui n'est pas un objet (liste, texte, JSON cassé) donne `400 REGLAGE_INVALIDE` (« Envoyez la requête au format JSON (un objet). », `champ` `null`) sur tous les endpoints qui lisent un corps JSON, jamais le 422 interne de FastAPI.
 
 Côté front, `mock.js` transforme ça en exception :
@@ -787,6 +789,7 @@ Le serveur interroge `GET {url}/api/version` (OctoPrint) ou `GET {url}/server/in
 - `400 REGLAGE_INVALIDE` : `type` inconnu ou `cle_api` illisible (`champ` = `type` ou `cle_api`).
 - `502 IMPRIMANTE_INACCESSIBLE` (« Imprimante inaccessible sur http://… Vérifiez qu’elle est allumée et sur le même réseau. », `champ` `url`) : machine éteinte, délai dépassé, erreur du serveur, ou une autre page web a répondu.
 - `502 CLE_API_REFUSEE` (« La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint. », `champ` `cle_api`) : l'imprimante répond 401 ou 403.
+- `409 IMPRIMANTE_OCCUPEE` (« L’imprimante est déjà en train d’imprimer. », `champ` `null`) : l'imprimante répond 409.
 
 Astuce mock : une adresse qui contient « erreur » déclenche `IMPRIMANTE_INACCESSIBLE`.
 
@@ -827,7 +830,14 @@ Le serveur découpe d'abord chaque STL, puis envoie le G-code (`POST {url}/api/f
 - `404 FICHIER_INTROUVABLE` : un nom n'est pas un STL de ce chapitre (`champ` `fichiers` ; rien n'est envoyé).
 - `400 ADRESSE_INVALIDE`, `400 REGLAGE_INVALIDE` (`type`, `cle_api`, `fichiers`, `demarrer`).
 - `500 TRANCHEUR_ABSENT` (« PrusaSlicer n’est pas installé sur cet ordinateur. Téléchargez les STL et ouvrez-les dans votre trancheur. »). Le serveur cherche `prusa-slicer` ou `prusa-slicer-console` dans le PATH, ou le programme indiqué par la variable d'environnement `PRUSA_SLICER`.
-- `500 DECOUPE_ECHOUEE` (« La découpe de « CH1_Plaque_1.stl » en G-code a échoué. … »).
+- `500 DECOUPE_ECHOUEE` (« La découpe de « CH1_Plaque_1.stl » en G-code a échoué. … »), y compris quand `PRUSA_PROFIL` désigne un fichier qui n'existe pas.
+
+**Variables d'environnement du serveur (découpe)**
+
+| Variable | Rôle |
+|---|---|
+| `PRUSA_SLICER` | chemin du programme PrusaSlicer en ligne de commande, si `prusa-slicer` n'est pas dans le PATH |
+| `PRUSA_PROFIL` | chemin d'un profil `.ini` exporté de PrusaSlicer (*Fichier → Exporter → Exporter la configuration*). Si elle est définie, la commande devient `prusa-slicer --export-gcode --load <profil> --layer-height 0.12 -o … …` : le profil règle la machine et le filament, la hauteur de couche 0,12 mm l'emporte. Absente ou vide : aucun profil n'est chargé (comportement d'origine). Les variables sont lues à chaque envoi (à définir avant de lancer le serveur). |
 - `502 IMPRIMANTE_INACCESSIBLE`, `502 CLE_API_REFUSEE` (comme au § 4.25).
 - `409 IMPRIMANTE_OCCUPEE` (« L’imprimante est déjà en train d’imprimer. », `champ` `null`) : OctoPrint répond 409 (imprimante en cours d'impression ou fichier verrouillé). Même ajout « N fichier(s) avaient déjà été envoyés. » si l'envoi était commencé. Le front propose d'attendre la fin de l'impression ou de décocher « Démarrer l'impression ».
 
@@ -883,6 +893,7 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `PLAQUE_TROP_PETITE` | 422 | idem |
 | `SELECTION_INVALIDE` | 400 | simulation, génération |
 | `SELECTION_HORS_LIMITES` | 400 | simulation, génération |
+| `ROUTE_INCONNUE` | 404 | toute adresse `/api/...` inconnue ou méthode non prévue |
 | `CHAPITRE_INTROUVABLE` | 404 | tout ce qui prend `{n}` |
 | `PLAQUE_INTROUVABLE` | 404 | suivi |
 | `FICHIER_INTROUVABLE` | 404 | téléchargements |

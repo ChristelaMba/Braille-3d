@@ -248,8 +248,8 @@
       if (!m) throw invalide();
       const a = +m[1], b = m[2] ? +m[2] : a;
       if (b < a) throw invalide();                       // « 3-1 » n'est pas une plage
-      if (a < 1) horsLimites = true;                     // « 0 » : numéro hors limites
-      else for (let i = a; i <= Math.min(b, total + 1); i++) nums.add(i);
+      if (a < 1 || a > total || b > total) horsLimites = true;   // « 0 », « 999 » ou « 2-99 » : hors limites
+      if (a >= 1) for (let i = a; i <= Math.min(b, total + 1); i++) nums.add(i);
     }
     const liste = [...nums].sort((a, b) => a - b);
     if (horsLimites || liste.some((n) => n > total))

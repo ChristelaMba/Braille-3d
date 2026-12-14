@@ -2548,6 +2548,7 @@ def test_envoi_decoupe_qui_ne_produit_rien(faux_stl, imprimante, monkeypatch):
 
 
 def test_la_commande_du_trancheur_est_celle_du_contrat(monkeypatch, tmp_path):
+    monkeypatch.delenv("PRUSA_PROFIL", raising=False)
     appels = []
     monkeypatch.setattr(main.subprocess, "run", lambda cmd, **kw: appels.append((cmd, kw)))
     main.decouper_gcode("C:/PrusaSlicer/prusa-slicer.exe", tmp_path / "a.stl", tmp_path / "a.gcode")
@@ -2555,6 +2556,31 @@ def test_la_commande_du_trancheur_est_celle_du_contrat(monkeypatch, tmp_path):
     assert cmd == ["C:/PrusaSlicer/prusa-slicer.exe", "--export-gcode", "--layer-height", "0.12",
                    "-o", str(tmp_path / "a.gcode"), str(tmp_path / "a.stl")]
     assert kw["check"] is True and kw["capture_output"] is True and kw["timeout"] == 600 and "shell" not in kw
+
+
+def test_la_commande_du_trancheur_avec_un_profil(monkeypatch, tmp_path):
+    profil = tmp_path / "ma_machine.ini"
+    profil.write_text("[print]\n")
+    monkeypatch.setenv("PRUSA_PROFIL", str(profil))
+    appels = []
+    monkeypatch.setattr(main.subprocess, "run", lambda cmd, **kw: appels.append(cmd))
+    main.decouper_gcode("prusa-slicer", tmp_path / "a.stl", tmp_path / "a.gcode")
+    assert appels[0] == ["prusa-slicer", "--export-gcode", "--load", str(profil), "--layer-height", "0.12",
+                         "-o", str(tmp_path / "a.gcode"), str(tmp_path / "a.stl")]
+    assert appels[0].index("--load") < appels[0].index("--layer-height")      # la hauteur de couche l'emporte
+    monkeypatch.setenv("PRUSA_PROFIL", "   ")                                  # vide : comme si elle n'existait pas
+    main.decouper_gcode("prusa-slicer", tmp_path / "a.stl", tmp_path / "a.gcode")
+    assert "--load" not in appels[1]
+
+
+def test_envoi_profil_prusaslicer_introuvable(faux_stl, imprimante, monkeypatch, tmp_path):
+    chapitre_genere()
+    monkeypatch.setenv("PRUSA_PROFIL", str(tmp_path / "n_existe_pas.ini"))
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: "prusa-slicer")
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: pytest.fail("PrusaSlicer ne doit pas être lancé"))
+    r = envoyer()
+    verifier_erreur(r, 500, "DECOUPE_ECHOUEE", "fichiers")                     # et non TRANCHEUR_ABSENT
+    assert str(tmp_path) not in r.text and imprimante.requetes == []
 
 
 def test_trouver_le_trancheur(monkeypatch):
@@ -2645,3 +2671,137 @@ def test_la_cle_api_n_est_pas_enregistree(faux_stl, trancheur, imprimante, donne
             assert CLE not in fichier.read_text(encoding="utf-8", errors="ignore"), fichier
     assert CLE not in client.get("/api/reglages").text and CLE not in client.get("/api/etat").text
     assert CLE not in client.get("/api/reglages/ini").text
+
+
+# ======================================================================
+# Parcours complet, comme une vraie utilisatrice (PDF -> impression -> suppression)
+# ======================================================================
+PHRASES_PDF = ("La science aide a observer le monde. Elle pose des questions et cherche des reponses. "
+               "Un scientifique observe, propose une hypothese, puis la verifie. ") * 5
+
+
+def test_parcours_complet_d_une_utilisatrice(donnees, explorateur):
+    import trimesh
+
+    # 1. Premier lancement : rien dans l'atelier.
+    etat = client.get("/api/etat").json()
+    assert etat["premier_lancement"] is True and etat["dernier_dossier"] is None
+    assert client.get("/api/chapitres").json() == {"total": 0, "chapitres": []}
+    opts = client.get("/api/options").json()
+    assert ".pdf" in opts["formats_acceptes"] and "perso" in [i["id"] for i in opts["imprimantes"]]
+
+    # 2. Import d'un cours PDF.
+    r = importer("cours_sciences.pdf", pdf_avec_texte(PHRASES_PDF), chapitre="1", titre="Les sciences")
+    assert r.status_code == 200, r.text
+    imp = r.json()
+    assert (imp["chapitre"], imp["titre"], imp["fichier"]["format"], imp["fichier"]["pages"]) == \
+        ("1", "Les sciences", "pdf", 1)
+    assert imp["statistiques"]["caracteres"] > 500 and imp["blocs"][0]["braille"]
+    assert client.get("/api/etat").json()["premier_lancement"] is False
+
+    # 3. Réglages : plateau perso, enregistrés, puis vérifiés en direct.
+    reglages = {**client.get("/api/reglages").json(), "imprimante": "perso", "plateau_x": 200, "plateau_y": 200,
+                "minutes_par_plaque": 270, "application": {"nom_imprimante": "Imprimante de l’école", "dossier_sortie": ""}}
+    assert client.put("/api/reglages", json=reglages).json()["plateau_x"] == 200
+    mep = client.post("/api/reglages/verifier", json=reglages).json()
+    assert mep["tient_sur_plateau"] is True and mep["espace_libre_mm"] == 15
+    assert client.get("/api/etat").json()["configuration_active"]["nom_imprimante"] == "Imprimante de l’école"
+
+    # 4. Simulation puis aperçu.
+    sim = client.post("/api/simulation", json={"chapitre": "1", "selection": "toutes"}).json()
+    n = sim["plaques_total"]
+    assert n >= 2 and sim["plaques_selectionnees"] == list(range(1, n + 1))
+    assert (sim["duree_par_plaque_min"], sim["duree_totale_min"]) == (270, 270 * n)
+    ap = client.post("/api/apercu", json={"chapitre": "1"}).json()
+    assert ap["plaques_total"] == n and [p["numero"] for p in ap["plaques"]] == list(range(1, n + 1))
+    assert ap["plaques"][0]["svg"].startswith("<svg") and ap["plaques"][0]["entete"]["texte"] == f"CH 1 - PLAQUE 1 / {n}"
+    points_apercu = [p["nb_points"] for p in ap["plaques"]]
+    assert all(points_apercu)
+
+    # 5. Génération réelle (vrais STL), avec suivi de l'avancement.
+    r = client.post("/api/generer", json={"chapitre": "1", "selection": "toutes"})
+    assert r.status_code == 202 and r.json()["plaques_a_generer"] == n
+    tid = r.json()["tache_id"]
+    verifier_erreur(client.post("/api/generer", json={"chapitre": "1"}), 409, "GENERATION_EN_COURS", None)
+    progressions = []
+    fin = time.time() + 120
+    while time.time() < fin:
+        d = client.get(f"/api/generer/{tid}").json()
+        progressions.append(d["progression"])
+        if d["etat"] != "en_cours":
+            break
+        time.sleep(0.05)
+    assert d["etat"] == "termine" and d["progression"] == 100 and d["erreur"] is None
+    assert progressions == sorted(progressions) and progressions[0] < 100    # la barre ne recule jamais
+    assert [p["nb_points"] for p in d["plaques"]] == points_apercu            # l'aperçu annonçait les bons points
+    assert len(d["fichiers"]) == 3 * n + 3
+
+    # 6. Téléchargements : STL valide, ZIP, fiche imprimable.
+    for f in d["fichiers"]:
+        assert client.get(f["url"]).status_code == 200, f["url"]
+    stl = client.get("/api/fichiers/1/CH1_Plaque_1.stl").content
+    maillage = trimesh.load(io.BytesIO(stl), file_type="stl")
+    assert maillage.is_watertight and maillage.volume > 0 and round(maillage.extents[0]) == 170
+    with zipfile.ZipFile(io.BytesIO(client.get("/api/chapitres/1/zip").content)) as z:
+        assert f"CH1_Plaque_{n}.stl" in z.namelist() and "CH1_fiche_impression.md" in z.namelist()
+        assert z.testzip() is None
+    fiche = client.get("/api/chapitres/1/fiche")
+    assert fiche.headers["content-type"].startswith("text/html") and "Les sciences" in fiche.text
+    assert "Cours : cours_sciences.pdf" in fiche.text
+
+    # 7. Historique et détail.
+    assert client.get("/api/etat").json()["dernier_dossier"] == "plaques_CH1"
+    liste = client.get("/api/chapitres", params={"recherche": "sciences"}).json()
+    assert liste["total"] == 1 and liste["chapitres"][0]["statut"] == "genere"
+    assert liste["chapitres"][0]["nb_plaques"] == n and liste["chapitres"][0]["duree_totale_min"] == 270 * n
+    det = client.get("/api/chapitres/1").json()
+    assert abs(det["impression"]["filament_total_g"] - sim["filament_total_g"]) <= n     # même estimation que la simulation
+    assert abs(det["cout_total_fcfa"] - sim["cout_total_fcfa"]) <= n * 25
+    assert client.post("/api/chapitres/1/ouvrir-dossier").json() == {"ok": True, "dossier": "plaques_CH1"}
+    assert explorateur == [donnees / "plaques_CH1"]
+
+    # 8. Suivi d'impression : une plaque imprimée, puis toutes.
+    r = client.patch("/api/chapitres/1/suivi/1", json={"imprimee": True, "lue": True, "duree_reelle_min": 264,
+                                                       "remarque": "Points lisibles"})
+    assert r.json()["imprimee"] is True and r.json()["duree_reelle_min"] == 264
+    assert client.get("/api/chapitres/1").json()["statut"] == "en_impression"
+    for i in range(2, n + 1):
+        client.patch(f"/api/chapitres/1/suivi/{i}", json={"imprimee": True})
+    fin_suivi = client.get("/api/chapitres").json()["chapitres"][0]
+    assert (fin_suivi["statut"], fin_suivi["plaques_imprimees"]) == ("imprime", n)
+
+    # 9. Suppression : plus rien, retour au premier lancement.
+    assert client.delete("/api/chapitres/1").json() == {"ok": True, "message": "Chapitre 1 et ses fichiers supprimés."}
+    assert client.get("/api/chapitres").json()["total"] == 0
+    verifier_erreur(client.get("/api/chapitres/1"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    verifier_erreur(client.get("/api/fichiers/1/CH1_Plaque_1.stl"), 404, "FICHIER_INTROUVABLE", None)
+    etat = client.get("/api/etat").json()
+    assert etat["premier_lancement"] is True and etat["dernier_dossier"] is None
+    assert [p.name for p in donnees.iterdir() if p.name.startswith(("plaques_", ".gen_"))] == []
+    assert list((donnees / "cours").iterdir()) == []
+
+
+# ---------------------------------------------------------------- le serveur sert aussi le front (§ 1.1)
+def test_le_serveur_sert_le_front():
+    r = client.get("/")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert client.get("/js/mock.js").status_code == 200
+
+
+# ---------------------------------------------------------------- adresse de l'API inconnue : format du contrat
+@pytest.mark.parametrize("methode, url", [("get", "/api/inconnue"), ("post", "/api/chapitres/1/inconnu"),
+                                          ("delete", "/api/etat"), ("post", "/api/etat"), ("put", "/api/generer/x"),
+                                          ("get", "/api/")])
+def test_adresse_de_l_api_inconnue(methode, url):
+    r = getattr(client, methode)(url)
+    verifier_erreur(r, 404, "ROUTE_INCONNUE", None, "Cette adresse de l’API n’existe pas.")
+
+
+def test_les_pages_du_front_inconnues_gardent_la_reponse_standard():
+    r = client.get("/page_qui_n_existe_pas.html")
+    assert r.status_code == 404 and "ROUTE_INCONNUE" not in r.text
+
+
+def test_les_erreurs_du_contrat_ne_sont_pas_modifiees_par_le_gestionnaire_404():
+    verifier_erreur(client.get("/api/chapitres/9"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    verifier_erreur(client.get("/api/generer/zzz"), 404, "TACHE_INTROUVABLE", None)
