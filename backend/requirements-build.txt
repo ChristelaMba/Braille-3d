@@ -1,0 +1,3 @@
+# Fabrication de Braille3D.exe (voir docs/INSTALLATION_EXE.md). Pas nécessaire pour lancer ou tester le serveur.
+-r requirements.txt
+pyinstaller

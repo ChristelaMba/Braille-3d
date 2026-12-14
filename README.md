@@ -25,6 +25,10 @@ python backend\main.py
 
 Ouvrir http://localhost:8000. Vérification : http://localhost:8000/api/sante doit afficher `{"statut":"ok"}`.
 
+## Application Windows (.exe)
+
+`build_exe.bat` fabrique `dist\Braille3D\Braille3D.exe` (voir `docs/INSTALLATION_EXE.md`). `python backend\lanceur.py` fait la même chose que l'exe, sans le fabriquer.
+
 ## Tests
 
 ```powershell
