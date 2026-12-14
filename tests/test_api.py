@@ -758,3 +758,340 @@ def test_export_puis_import_redonne_les_memes_reglages():
     assert client.put("/api/reglages", json=envoi).status_code == 200
     exporte = client.get("/api/reglages/ini").text
     assert envoyer_ini("reglages_plaques.ini", exporte).json() == envoi
+
+
+# ======================================================================
+# 4.10 POST /api/simulation  et  4.11 POST /api/apercu
+# ======================================================================
+PHRASE = "La science aide à observer le monde. "
+COURS_3_PLAQUES = ("# Introduction aux sciences\n\n" + (PHRASE * 7).strip() + "\n\n" + (PHRASE * 7).strip())
+PHRASE_LONGUE = "Mot " * 175 + "fin."                     # une seule phrase : elle déborde de plaque en plaque
+REG_270 = {**PERSO_200, "minutes_par_plaque": 270}          # l'exemple du contrat : 270 min par plaque
+CHAMPS_SIMULATION = {
+    "chapitre", "titre", "plaques_total", "plaques_estimees", "plaques_selectionnees",
+    "duree_par_plaque_min", "duree_totale_min", "duree_mesuree", "filament_par_plaque_g",
+    "filament_total_g", "cout_par_plaque_fcfa", "cout_total_fcfa", "prix_kg_fcfa", "materiau",
+    "mise_en_page", "caracteres_ignores", "avertissements",
+}
+MESSAGE_SELECTION = "Écrivez une plage (1-3) ou une liste (2, 5, 7)."
+
+
+def creer_cours(texte=COURS_3_PLAQUES, chapitre="1"):
+    r = importer("cours.txt", texte.encode("utf-8"), chapitre=chapitre)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def simuler(selection="toutes", chapitre="1", reglages=REG_270, **extra):
+    corps = {"chapitre": chapitre, "selection": selection, **extra}
+    if reglages is not None:
+        corps["reglages"] = reglages
+    return client.post("/api/simulation", json=corps)
+
+
+def apercu(chapitre="1", reglages=REG_270, **extra):
+    corps = {"chapitre": chapitre, **extra}
+    if reglages is not None:
+        corps["reglages"] = reglages
+    return client.post("/api/apercu", json=corps)
+
+
+def fichiers_des_donnees(donnees):
+    return sorted(p.name for p in donnees.iterdir())
+
+
+def test_le_cours_de_test_donne_bien_trois_plaques():
+    creer_cours()
+    assert apercu().json()["plaques_total"] == 3
+
+
+# ---------------------------------------------------------------- 4.10
+def test_simulation_exemple_du_contrat_3_plaques_13_h_30():
+    """3 plaques et 13 h 30 (3 × 270 min mesurées) comme dans l'exemple du contrat. Les
+    grammes diffèrent : le moteur calcule ~65 g pour une plaque de 170 × 170 × 3 mm en PLA
+    (l'exemple du contrat annonce 36 g, ce qui correspondrait à une plaque d'environ 127 × 127)."""
+    import braille_plates as bp
+    creer_cours()
+    r = simuler()
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert set(d) == CHAMPS_SIMULATION
+    assert (d["chapitre"], d["titre"]) == ("1", "Introduction aux sciences")
+    assert d["plaques_total"] == 3 and d["plaques_selectionnees"] == [1, 2, 3]
+    assert d["duree_par_plaque_min"] == 270 and d["duree_totale_min"] == 810     # 13 h 30
+    assert d["duree_mesuree"] is True
+    assert d["materiau"] == "PLA" and d["prix_kg_fcfa"] == 20000
+    # filament et coût : formules du moteur, calculées ici à partir des points de l'aperçu
+    points = [p["nb_points"] for p in apercu().json()["plaques"]]
+    cfg = bp.Config(imprimante="perso", plateau_x=200, plateau_y=200, minutes_par_plaque=270)
+    attendu = round(bp.plate_grams(cfg, bp.compute_layout(cfg), sum(points) / 3))
+    assert 60 <= attendu <= 70
+    assert d["filament_par_plaque_g"] == attendu and d["filament_total_g"] == 3 * attendu
+    assert d["cout_par_plaque_fcfa"] == attendu * 20           # g / 1000 × 20 000 FCFA/kg
+    assert d["cout_total_fcfa"] == 3 * attendu * 20
+    assert d["caracteres_ignores"] == [] and d["avertissements"] == []
+
+
+def test_simulation_plaques_estimees_comme_le_moteur():
+    stats = creer_cours()["statistiques"]
+    d = simuler().json()
+    assert d["plaques_estimees"] == -(-stats["caracteres"] // int(275 * 0.96))   # 2 ; découpage réel : 3
+
+
+def test_simulation_mise_en_page_identique_a_verifier():
+    creer_cours()
+    d = simuler().json()
+    assert d["mise_en_page"] == client.post("/api/reglages/verifier", json=REG_270).json()
+    assert (d["mise_en_page"]["caracteres_par_ligne"], d["mise_en_page"]["lignes_par_plaque"]) == (25, 11)
+
+
+def test_simulation_duree_estimee_quand_elle_n_est_pas_mesuree():
+    import braille_plates as bp
+    creer_cours()
+    d = simuler(reglages=PERSO_200).json()
+    assert d["duree_mesuree"] is False
+    points = [p["nb_points"] for p in apercu(reglages=PERSO_200).json()["plaques"]]
+    cfg = bp.Config(imprimante="perso", plateau_x=200, plateau_y=200)
+    attendu = round(bp.minutes_per_plate(cfg, bp.compute_layout(cfg), sum(points) / 3))
+    assert d["duree_par_plaque_min"] == attendu and d["duree_totale_min"] == 3 * attendu
+    assert attendu != 270
+
+
+@pytest.mark.parametrize("selection, attendues", [
+    ("toutes", [1, 2, 3]), ("TOUTES", [1, 2, 3]), ("", [1, 2, 3]), (None, [1, 2, 3]),
+    ("1-2", [1, 2]), ("2", [2]), ("2, 3", [2, 3]), ("3,1", [1, 3]), ("1-2, 2-3", [1, 2, 3]),
+    ("3;1", [1, 3]), (" 1 - 3 ", [1, 2, 3]),
+])
+def test_simulation_selection_valide(selection, attendues):
+    creer_cours()
+    d = simuler(selection).json()
+    n = len(attendues)
+    assert d["plaques_selectionnees"] == attendues and d["plaques_total"] == 3
+    # durée, filament et coût portent sur les plaques sélectionnées
+    assert d["duree_totale_min"] == 270 * n
+    assert d["filament_total_g"] == d["filament_par_plaque_g"] * n
+    assert d["cout_total_fcfa"] == d["filament_total_g"] * 20
+
+
+def test_simulation_selection_absente_de_la_requete():
+    creer_cours()
+    d = client.post("/api/simulation", json={"chapitre": "1", "reglages": REG_270}).json()
+    assert d["plaques_selectionnees"] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("selection", ["4", "0", "0-2", "1-9", "2, 5, 7", "1, 4"])
+def test_simulation_erreur_selection_hors_limites(selection):
+    creer_cours()
+    r = simuler(selection)
+    verifier_erreur(r, 400, "SELECTION_HORS_LIMITES", "selection",
+                    "Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3.")
+
+
+def test_simulation_erreur_selection_hors_limites_chapitre_d_une_plaque():
+    creer_cours("Un seul petit paragraphe.", chapitre="petit")
+    verifier_erreur(simuler("2", chapitre="petit"), 400, "SELECTION_HORS_LIMITES", "selection",
+                    "Le chapitre ne compte qu’une plaquette. Saisissez le numéro 1.")
+
+
+@pytest.mark.parametrize("selection", ["abc", "3-1", "1-", "-2", "1,,2", "1.5", "2 5", 3, ["1"]])
+def test_simulation_erreur_selection_invalide(selection):
+    creer_cours()
+    verifier_erreur(simuler(selection), 400, "SELECTION_INVALIDE", "selection", MESSAGE_SELECTION)
+
+
+def test_simulation_erreur_chapitre_introuvable():
+    verifier_erreur(simuler(chapitre="9"), 404, "CHAPITRE_INTROUVABLE", "chapitre",
+                    "Chapitre 9 introuvable. Importez d’abord le cours.")
+
+
+def test_simulation_erreur_chapitre_absent_ou_corps_absent():
+    verifier_erreur(client.post("/api/simulation", json={"reglages": REG_270}),
+                    404, "CHAPITRE_INTROUVABLE", "chapitre")
+    verifier_erreur(client.post("/api/simulation"), 400, "REGLAGE_INVALIDE", None)
+
+
+def test_simulation_erreur_cours_disparu_du_disque(donnees):
+    creer_cours()
+    (donnees / "cours" / "1.txt").unlink()
+    verifier_erreur(simuler(), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+
+
+def test_simulation_erreur_plaque_hors_plateau():
+    creer_cours()
+    r = simuler(reglages={**PERSO_200, "largeur": 300, "hauteur": 300})
+    verifier_erreur(r, 422, "PLAQUE_HORS_PLATEAU", "largeur",
+                    "La plaque 300 × 300 mm ne tient pas sur le plateau 200 × 200 mm. "
+                    "Réduisez la taille ou cochez « Plus grande plaquette possible ».")
+
+
+def test_simulation_erreur_plaque_trop_petite():
+    creer_cours()
+    r = simuler(reglages={**PERSO_200, "largeur": 30, "hauteur": 30})
+    verifier_erreur(r, 422, "PLAQUE_TROP_PETITE", "largeur")
+
+
+def test_simulation_erreurs_de_reglages():
+    creer_cours()
+    verifier_erreur(simuler(reglages={"imprimante": "perso"}), 400, "PLATEAU_MANQUANT", "plateau_x")
+    verifier_erreur(simuler(reglages={"imprimante": "x"}), 400, "IMPRIMANTE_INCONNUE", "imprimante")
+    verifier_erreur(simuler(reglages={"materiau": "BOIS"}), 400, "MATERIAU_INCONNU", "materiau")
+    verifier_erreur(simuler(reglages={"pas_cellule": 0}), 400, "REGLAGE_INVALIDE", "pas_cellule")
+    verifier_erreur(simuler(reglages="beaucoup"), 400, "REGLAGE_INVALIDE", None)
+
+
+def test_simulation_l_erreur_de_chapitre_passe_avant_celle_de_reglages_et_de_selection():
+    verifier_erreur(simuler("abc", chapitre="9", reglages={"imprimante": "x"}),
+                    404, "CHAPITRE_INTROUVABLE", "chapitre")
+    creer_cours()
+    verifier_erreur(simuler("abc", reglages={"imprimante": "x"}), 400, "IMPRIMANTE_INCONNUE", "imprimante")
+    verifier_erreur(simuler("abc", reglages={**PERSO_200, "largeur": 999}), 422, "PLAQUE_HORS_PLATEAU", "largeur")
+
+
+def test_simulation_sans_reglages_utilise_ceux_enregistres():
+    creer_cours()
+    client.put("/api/reglages", json={**PERSO_200, "minutes_par_plaque": 100, "prix_kg_fcfa": 30000})
+    d = simuler(reglages=None).json()
+    assert d["duree_par_plaque_min"] == 100 and d["prix_kg_fcfa"] == 30000
+
+
+def test_simulation_prix_et_materiau_viennent_des_reglages():
+    creer_cours()
+    pla = simuler().json()
+    d = simuler(reglages={**REG_270, "prix_kg_fcfa": 30000, "materiau": "PETG"}).json()
+    assert (d["materiau"], d["prix_kg_fcfa"]) == ("PETG", 30000)
+    assert d["filament_par_plaque_g"] >= pla["filament_par_plaque_g"]          # PETG : 1,27 g/cm³ contre 1,24
+    assert d["cout_par_plaque_fcfa"] == d["filament_par_plaque_g"] * 30
+
+
+def test_simulation_caracteres_non_traduits_signales():
+    creer_cours("# Titre\n\nUn signe ※ étrange.", chapitre="2")
+    d = simuler(chapitre="2").json()
+    assert d["caracteres_ignores"] == ["※"]
+    assert d["avertissements"] == ["1 caractère non traduit : ※"]
+    creer_cours("# Titre\n\nDeux signes ※ et ☃ étranges.", chapitre="3")
+    d = simuler(chapitre="3").json()
+    assert d["caracteres_ignores"] == ["※", "☃"]                # triés par code Unicode
+    assert d["avertissements"] == ["2 caractères non traduits : ※ ☃"]
+
+
+def test_simulation_avertissements_de_mise_en_page_avant_les_caracteres_non_traduits():
+    creer_cours("# Titre\n\nUn signe ※.", chapitre="2")
+    d = simuler(chapitre="2", reglages={**REG_270, "epaisseur": 1}).json()
+    assert d["avertissements"][0].startswith("Épaisseur < 1,5 mm")
+    assert d["avertissements"][-1] == "1 caractère non traduit : ※"
+
+
+def test_simulation_n_ecrit_aucun_fichier(donnees):
+    creer_cours()
+    avant = fichiers_des_donnees(donnees)
+    assert simuler().status_code == 200 and apercu().status_code == 200
+    assert fichiers_des_donnees(donnees) == avant == ["atelier.json", "cours"]
+    assert [p.name for p in (donnees / "cours").iterdir()] == ["1.txt"]
+
+
+def test_arrondi_demi_vers_le_haut():
+    from main import arrondi
+    assert [arrondi(x) for x in (0.4, 0.5, 2.5, 35.6, 36.0)] == [0, 1, 3, 36, 36]
+
+
+# ---------------------------------------------------------------- 4.11
+def test_apercu_structure():
+    creer_cours()
+    r = apercu()
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert set(d) == {"chapitre", "titre", "plaques_total", "mise_en_page", "plaques"}
+    assert (d["chapitre"], d["titre"], d["plaques_total"]) == ("1", "Introduction aux sciences", 3)
+    assert d["mise_en_page"] == client.post("/api/reglages/verifier", json=REG_270).json()
+    assert [p["numero"] for p in d["plaques"]] == [1, 2, 3]
+    for p in d["plaques"]:
+        assert set(p) == {"numero", "entete", "lignes", "suite_precedente", "suite_suivante",
+                          "nb_points", "svg"}
+        assert set(p["entete"]) == {"texte", "braille", "titre", "titre_braille"}
+        assert 1 <= len(p["lignes"]) <= 11
+        for ligne in p["lignes"]:
+            assert set(ligne) == {"texte", "braille"}
+            assert 1 <= len(ligne["braille"]) <= 25
+            assert all(0x2800 <= ord(c) <= 0x28FF for c in ligne["braille"])
+
+
+def test_apercu_entete_en_clair_et_en_braille():
+    import braille_plates as bp
+    creer_cours()
+    plaques = apercu().json()["plaques"]
+    for i, p in enumerate(plaques, 1):
+        assert p["entete"]["texte"] == f"CH 1 - PLAQUE {i} / 3"
+        assert p["entete"]["braille"] == bp.to_braille(f"CH 1 - PLAQUE {i} / 3")
+        assert p["entete"]["titre"] == "Introduction aux sciences"
+        assert p["entete"]["titre_braille"] == bp.to_braille("Introduction aux sciences")
+
+
+def test_apercu_lignes_identiques_au_decoupage_du_moteur(donnees):
+    """Texte en clair et braille de chaque ligne = pack(build_lines(...)) du moteur."""
+    import braille_plates as bp
+    creer_cours()
+    cfg = bp.Config(imprimante="perso", plateau_x=200, plateau_y=200)
+    lay = bp.compute_layout(cfg)
+    attendu = bp.pack(bp.build_lines(bp.read_blocks(donnees / "cours" / "1.txt"), lay.cols,
+                                     cfg.table_braille), lay.rows)
+    plaques = apercu().json()["plaques"]
+    assert len(plaques) == len(attendu)
+    for p, e in zip(plaques, attendu):
+        assert [l["braille"] for l in p["lignes"]] == e["lines"]
+        assert [l["texte"] for l in p["lignes"]] == e["src"]
+        assert (p["suite_precedente"], p["suite_suivante"]) == (e["prev"], e["next"])
+    assert plaques[0]["lignes"][0]["texte"].startswith("Introduction")
+
+
+def test_apercu_svg_de_chaque_plaque():
+    import re as regex
+    creer_cours()
+    for p in apercu().json()["plaques"]:
+        svg = p["svg"]
+        assert svg.startswith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="')
+        assert svg.rstrip().endswith("</svg>")
+        balise = svg[:svg.index(">")]
+        assert 'width="100%"' in balise and "height=" not in balise     # mis à l'échelle par le front
+        assert len(regex.findall(r"<circle ", svg)) == p["nb_points"] > 0
+
+
+def test_apercu_phrase_qui_continue_sur_la_plaque_suivante():
+    creer_cours(PHRASE_LONGUE, chapitre="long")
+    plaques = apercu(chapitre="long").json()["plaques"]
+    assert len(plaques) >= 3
+    assert [(p["suite_precedente"], p["suite_suivante"]) for p in plaques] == \
+        [(False, True)] + [(True, True)] * (len(plaques) - 2) + [(True, False)]
+
+
+def test_apercu_ignore_la_selection():
+    creer_cours()
+    d = apercu(selection="abc").json()                      # « comme /api/simulation (sans la sélection) »
+    assert d["plaques_total"] == 3
+
+
+def test_apercu_taille_auto_change_le_decoupage():
+    creer_cours()
+    petit = apercu(reglages={**PERSO_200, "largeur": 100, "hauteur": 100}).json()
+    assert petit["plaques_total"] > 3
+    assert petit["mise_en_page"]["caracteres_par_ligne"] < 25
+
+
+def test_apercu_erreurs():
+    verifier_erreur(apercu(chapitre="9"), 404, "CHAPITRE_INTROUVABLE", "chapitre",
+                    "Chapitre 9 introuvable. Importez d’abord le cours.")
+    creer_cours()
+    verifier_erreur(apercu(reglages={**PERSO_200, "largeur": 300, "hauteur": 300}),
+                    422, "PLAQUE_HORS_PLATEAU", "largeur")
+    verifier_erreur(apercu(reglages={**PERSO_200, "largeur": 30, "hauteur": 30}),
+                    422, "PLAQUE_TROP_PETITE", "largeur")
+    verifier_erreur(apercu(reglages={"imprimante": "perso"}), 400, "PLATEAU_MANQUANT", "plateau_x")
+    verifier_erreur(apercu(reglages={"imprimante": "x"}), 400, "IMPRIMANTE_INCONNUE", "imprimante")
+    verifier_erreur(apercu(reglages={"materiau": "BOIS"}), 400, "MATERIAU_INCONNU", "materiau")
+    verifier_erreur(client.post("/api/apercu"), 400, "REGLAGE_INVALIDE", None)
+
+
+def test_apercu_sans_reglages_utilise_ceux_enregistres():
+    creer_cours()
+    client.put("/api/reglages", json={**PERSO_200, "largeur": 100, "hauteur": 100})
+    d = apercu(reglages=None).json()
+    assert d["mise_en_page"]["plaque"]["largeur"] == 100 and d["plaques_total"] > 3

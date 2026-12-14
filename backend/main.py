@@ -294,8 +294,14 @@ def mise_en_page_json(cfg, plaque, cols, rows, tient, tourner, libre, avertissem
 
 
 def calculer_mise_en_page(cfg) -> dict:
-    """compute_layout -> objet MiseEnPage. Une plaque impossible n'est pas une erreur HTTP :
-    elle est décrite dans `erreur` (§ 2.2) ; l'appelant décide quoi en faire."""
+    return mise_en_page_et_layout(cfg)[0]
+
+
+def mise_en_page_et_layout(cfg):
+    """compute_layout -> (objet MiseEnPage, Layout du moteur ; None si la plaque est impossible).
+
+    Une plaque impossible n'est pas une erreur HTTP : elle est décrite dans `erreur` (§ 2.2) ;
+    l'appelant décide quoi en faire."""
     verifier_config(cfg)
     try:
         lay = bp.compute_layout(cfg)
@@ -309,7 +315,7 @@ def calculer_mise_en_page(cfg) -> dict:
                    "message": f"La plaque {m[1]} × {m[2]} mm ne tient pas sur le plateau "
                               f"{m[3]} × {m[4]} mm{libre}. Réduisez la taille ou cochez "
                               "« Plus grande plaquette possible »."}
-            return mise_en_page_json(cfg, (float(m[1]), float(m[2])), 0, 0, False, False, 0, [], err)
+            return mise_en_page_json(cfg, (float(m[1]), float(m[2])), 0, 0, False, False, 0, [], err), None
         m = re.search(r"Plaque trop petite : (\d+) cellules x (\d+) lignes", msg)
         if m:
             cols, rows = int(m[1]), int(m[2])
@@ -317,13 +323,13 @@ def calculer_mise_en_page(cfg) -> dict:
                    "message": f"Plaque trop petite : {cols} cellule{'s' if cols > 1 else ''} × "
                               f"{rows} ligne{'s' if rows > 1 else ''}. "
                               "Agrandissez la plaque ou réduisez les marges."}
-            return mise_en_page_json(cfg, plaque_demandee(cfg), cols, rows, False, False, 0, [], err)
+            return mise_en_page_json(cfg, plaque_demandee(cfg), cols, rows, False, False, 0, [], err), None
         erreur(400, "REGLAGE_INVALIDE", accentuer(msg))
     bx, by = cfg.bed
     W, H = (lay.H, lay.W) if lay.rotate_hint else (lay.W, lay.H)     # sens réel sur le plateau
     libre = max(0, min(bx - W, by - H) / 2)       # marge réelle de chaque côté, plaquette centrée (E5)
     return mise_en_page_json(cfg, (lay.W, lay.H), lay.cols, lay.rows, True, lay.rotate_hint,
-                             libre, [accentuer(w) for w in lay.warnings], None)
+                             libre, [accentuer(w) for w in lay.warnings], None), lay
 
 
 # ======================================================================
@@ -598,6 +604,166 @@ def importer(fichier: UploadFile | None = File(None),
         "caracteres_ignores": ignores,
         "avertissements": avertissements,
     }
+
+
+# ======================================================================
+# 4.10 POST /api/simulation  et  4.11 POST /api/apercu
+# ======================================================================
+MESSAGE_SELECTION = "Écrivez une plage (1-3) ou une liste (2, 5, 7)."
+
+
+def arrondi(x) -> int:
+    return int(math.floor(x + 0.5))               # 2,5 -> 3 (round() de Python donnerait 2)
+
+
+def trouver_chapitre(corps):
+    """-> (numéro, fiche du chapitre, chemin du cours). 404 CHAPITRE_INTROUVABLE sinon."""
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez la requête au format JSON.")
+    numero = str(corps.get("chapitre", "")).strip()
+    fiche = lire_atelier()["chapitres"].get(numero)
+    chemin = dossier_donnees() / fiche["fichier_cours"] if fiche else None
+    if not fiche or not chemin.is_file():
+        erreur(404, "CHAPITRE_INTROUVABLE",
+               f"Chapitre {numero} introuvable. Importez d’abord le cours.", "chapitre")
+    return numero, fiche, chemin
+
+
+def decouper_chapitre(corps):
+    """Le découpage complet du moteur (comme generate(..., simulation=True)), sans écrire de fichier.
+
+    Les erreurs sont celles du contrat, dans l'ordre : chapitre (404), réglages (400), plaque
+    impossible (422). Renvoie un dict : cfg, lay, mep, plaques, feats, titre, textes, ignores...
+    """
+    numero, fiche, chemin = trouver_chapitre(corps)
+    if corps.get("reglages") is None:             # pas de réglages envoyés : ceux enregistrés
+        cfg, _, _ = lire_reglages()
+    else:
+        cfg, _, _ = lire_corps_reglages(corps["reglages"])
+    mep, lay = mise_en_page_et_layout(cfg)
+    if mep["erreur"]:
+        e = mep["erreur"]
+        erreur(422, e["code"], e["message"], e["champ"])
+    with VERROU_MOTEUR:                           # bp.IGNORED est global
+        bp.IGNORED.clear()
+        try:
+            blocs = bp.read_blocks(chemin)
+        except (SystemExit, Exception) as e:      # le cours a été lu à l'import : fichier abîmé depuis
+            erreur(422, "FICHIER_ILLISIBLE", f"Impossible de lire le fichier : {e}", "fichier")
+        items = bp.build_lines(blocs, lay.cols, cfg.table_braille)
+        plaques = bp.pack(items, lay.rows)
+        total = len(plaques)
+        titre = fiche["titre"]
+        ligne_titre = (bp.wrap(bp.to_braille(titre, cfg.table_braille), 999) or [""])[0]
+        feats = [bp.plate_features(cfg, lay, p, bp.plate_header(cfg, numero, i, total, ligne_titre), i)
+                 for i, p in enumerate(plaques, 1)]
+        ignores = sorted(bp.IGNORED)
+    return {"numero": numero, "titre": titre, "cfg": cfg, "lay": lay, "mep": mep,
+            "blocs": blocs, "items": items, "plaques": plaques, "feats": feats,
+            "ligne_titre": ligne_titre, "ignores": ignores}
+
+
+def numeros_selection(selection, total) -> list:
+    """'toutes', '1-3' ou '2, 5, 7' -> numéros de plaques (parse_plaques du moteur)."""
+    if selection is None or (isinstance(selection, str) and selection.strip().lower() in ("", "toutes")):
+        spec = ""
+    elif isinstance(selection, str):
+        spec = selection
+    else:
+        erreur(400, "SELECTION_INVALIDE", MESSAGE_SELECTION, "selection")
+    try:
+        return bp.parse_plaques(spec, total)
+    except SystemExit as e:
+        msg = str(e)
+        if "n'existe pas" in msg:
+            hors = True
+        else:                                     # 0 (ou 0-3) : numéro hors limites, pas une faute de frappe
+            m = re.search(r"'(.*?)' \(exemples", msg)
+            hors = bool(m and re.fullmatch(r"0+(\s*-\s*\d+)?", m[1].strip()))
+        if hors:
+            erreur(400, "SELECTION_HORS_LIMITES",
+                   f"Le chapitre ne compte que {total} plaquettes. Saisissez des numéros entre 1 et {total}."
+                   if total > 1 else
+                   "Le chapitre ne compte qu’une plaquette. Saisissez le numéro 1.", "selection")
+        erreur(400, "SELECTION_INVALIDE", MESSAGE_SELECTION, "selection")
+
+
+def avertissement_non_traduits(ignores):
+    n = len(ignores)
+    return f"{n} caractère{'s' if n > 1 else ''} non traduit{'s' if n > 1 else ''} : " + " ".join(ignores)
+
+
+@app.post("/api/simulation")
+def simulation(corps: dict | None = Body(None)):
+    d = decouper_chapitre(corps)
+    cfg, lay, plaques, feats = d["cfg"], d["lay"], d["plaques"], d["feats"]
+    total = len(plaques)
+    choisies = numeros_selection(corps.get("selection"), total)
+    n = len(choisies)
+
+    # Mêmes calculs que generate() : durée et masse pour le nombre moyen de points d'une plaque.
+    points_moyens = sum(len(f[0]) for f in feats) / max(1, total)
+    minutes = arrondi(bp.minutes_per_plate(cfg, lay, points_moyens))
+    grammes = arrondi(bp.plate_grams(cfg, lay, points_moyens))      # entier, comme au § 1.3
+    capacite_utile = int(lay.capacity * 0.96)
+    n_caracteres = sum(len(texte) for _, texte in d["blocs"])
+    return {
+        "chapitre": d["numero"],
+        "titre": d["titre"],
+        "plaques_total": total,
+        "plaques_estimees": -(-n_caracteres // capacite_utile),
+        "plaques_selectionnees": choisies,
+        "duree_par_plaque_min": minutes,
+        "duree_totale_min": minutes * n,
+        "duree_mesuree": cfg.minutes_par_plaque > 0,
+        "filament_par_plaque_g": grammes,
+        "filament_total_g": grammes * n,
+        "cout_par_plaque_fcfa": arrondi(bp.plate_cost(cfg, grammes)),
+        "cout_total_fcfa": arrondi(bp.plate_cost(cfg, grammes * n)),
+        "prix_kg_fcfa": nombre(cfg.prix_kg_fcfa),
+        "materiau": cfg.materiau,
+        "mise_en_page": d["mep"],
+        "caracteres_ignores": d["ignores"],
+        "avertissements": d["mep"]["avertissements"]
+        + ([avertissement_non_traduits(d["ignores"])] if d["ignores"] else []),
+    }
+
+
+def svg_plaque(cfg, lay, pts, boxes) -> str:
+    """plate_svg du moteur écrit dans un fichier : on le relit. Largeur 100 % pour que le
+    front le mette à l'échelle (vignette ou vue détaillée) ; le viewBox garde les proportions."""
+    with tempfile.TemporaryDirectory() as tmp:
+        chemin = Path(tmp) / "plaque.svg"
+        bp.plate_svg(cfg, lay, pts, boxes, chemin)
+        svg = chemin.read_text(encoding="utf-8")
+    return re.sub(r' width="[^"]*" height="[^"]*"', ' width="100%"', svg, count=1)
+
+
+@app.post("/api/apercu")
+def apercu(corps: dict | None = Body(None)):
+    d = decouper_chapitre(corps)
+    cfg, lay, numero, titre = d["cfg"], d["lay"], d["numero"], d["titre"]
+    total = len(d["plaques"])
+    plaques = []
+    with VERROU_MOTEUR:
+        for i, (plaque, (pts, boxes)) in enumerate(zip(d["plaques"], d["feats"]), 1):
+            entete = bp.plate_header(cfg, numero, i, total, d["ligne_titre"])
+            plaques.append({
+                "numero": i,
+                "entete": {"texte": f"CH {numero} - PLAQUE {i} / {total}",
+                           "braille": entete[0],
+                           "titre": titre,
+                           "titre_braille": d["ligne_titre"]},
+                # texte vide = la ligne ne contient que la fin d'un mot coupé (cf. transcription F10)
+                "lignes": [{"texte": texte, "braille": braille}
+                           for braille, texte in zip(plaque["lines"], plaque["src"])],
+                "suite_precedente": plaque["prev"],
+                "suite_suivante": plaque["next"],
+                "nb_points": len(pts),
+                "svg": svg_plaque(cfg, lay, pts, boxes),
+            })
+    return {"chapitre": numero, "titre": titre, "plaques_total": total,
+            "mise_en_page": d["mep"], "plaques": plaques}
 
 
 # En dernier : "/" sert frontend/index.html, et le reste du dossier (css, js, pages).

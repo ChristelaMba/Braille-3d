@@ -407,6 +407,14 @@ Astuce mock : un fichier nommé `scan.pdf` déclenche `PDF_SANS_TEXTE` ; un .txt
 
 `selection` : `"toutes"`, une plage `"1-3"` ou une liste `"2, 5, 7"` (les trois boutons radio de E6). Le serveur fait le découpage complet (comme `generate(..., simulation=True)`) sans écrire de fichier.
 
+Règles de la sélection (celles de `parse_plaques` du moteur) :
+- `"toutes"`, `""` ou champ absent : toutes les plaques ; les majuscules et les espaces n'ont pas d'importance.
+- Numéros séparés par une virgule (ou un point-virgule), plages `a-b` avec `a ≤ b`, et mélange (`"1-3, 5"`). Les doublons sont ignorés et la réponse est triée.
+- `"3-1"`, `"abc"`, `"1,,2"`, un nombre décimal ou une valeur qui n'est pas du texte : `SELECTION_INVALIDE`.
+- `0` ou un numéro supérieur à `plaques_total` : `SELECTION_HORS_LIMITES`.
+
+`reglages` peut être omis : le serveur utilise alors les réglages enregistrés (§ 4.3).
+
 **Sortie 200**
 
 ```json
@@ -438,16 +446,23 @@ Correspondance avec E6 :
 - « Estimation : 2 plaquettes · Découpage réel : 3 plaquettes » : `plaques_estimees`, `plaques_total`.
 - Les durées, le filament et le coût portent sur les **plaques sélectionnées**.
 
-Calcul (F13) : grammes = volume (mm³) × densité / 1000 ; coût = grammes / 1000 × `prix_kg_fcfa`. Durée = `minutes_par_plaque` si > 0, sinon `minutes_per_plate`.
+Calcul (F13) : grammes = volume (mm³) × densité / 1000 ; coût = grammes / 1000 × `prix_kg_fcfa`. Durée = `minutes_par_plaque` si > 0, sinon `minutes_per_plate`. Le moteur calcule la durée et la masse d'une plaque pour le nombre moyen de points de **toutes** les plaques du chapitre (comme `generate`). Les grammes et les minutes d'une plaque sont arrondis à l'entier **avant** de calculer les totaux et le coût : `filament_total_g = filament_par_plaque_g × n`, `cout_total_fcfa = filament_total_g / 1000 × prix_kg_fcfa`, `duree_totale_min = duree_par_plaque_min × n` (n = nombre de plaques sélectionnées). L'écran affiche donc des totaux qui se recoupent.
+
+> Les valeurs de l'exemple ci-dessus (36 g, 2 160 FCFA) sont illustratives. Avec les réglages par défaut (plaque 170 × 170 mm, épaisseur 3 mm, PLA), le moteur calcule environ **65 g** par plaque (≈ 1 300 FCFA à 20 000 FCFA/kg). La durée de l'exemple (3 × 270 min = 13 h 30) est exacte quand `minutes_par_plaque = 270`.
+
+`avertissements` : ceux de la mise en page (§ 2.2), puis, s'il y en a, « 1 caractère non traduit : ※ » ou « 2 caractères non traduits : ※ ☃ » ; `caracteres_ignores` est trié par code Unicode.
 
 **Erreurs**
 
 | HTTP | `code` | Exemple de `message` | Écran |
 |---|---|---|---|
 | 400 | `SELECTION_INVALIDE` | Écrivez une plage (1-3) ou une liste (2, 5, 7). | E6 |
-| 400 | `SELECTION_HORS_LIMITES` | Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3. | E6-x |
+| 400 | `SELECTION_HORS_LIMITES` | Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3. (pour une seule plaquette : « Le chapitre ne compte qu’une plaquette. Saisissez le numéro 1. ») | E6-x |
 | 404 | `CHAPITRE_INTROUVABLE` | Chapitre 1 introuvable. Importez d’abord le cours. | E6 |
+| 400 | `PLATEAU_MANQUANT` / `IMPRIMANTE_INCONNUE` / `MATERIAU_INCONNU` / `REGLAGE_INVALIDE` | (voir § 4.6) | retour E5 |
 | 422 | `PLAQUE_HORS_PLATEAU` / `PLAQUE_TROP_PETITE` | (voir § 2.2) | retour E5 |
+
+Ordre des contrôles : chapitre (404), réglages (400), plaque impossible (422), puis sélection (400).
 
 ### 4.11 `POST /api/apercu` — aperçu des plaquettes (E7, E7-g)
 
@@ -485,10 +500,13 @@ Le serveur découpe le chapitre et produit, pour chaque plaque, le SVG (`plate_s
 ```
 
 - E7 « Vue détaillée » : `svg` (à insérer avec `innerHTML`), les sélecteurs « Texte en clair / Braille / Les deux » utilisent `lignes[].texte` et `lignes[].braille`.
+- `svg` est le dessin de `plate_svg` (1 unité = 1 mm, vu de dessus) avec `width="100%"` et sans hauteur : il s'adapte à la largeur de son conteneur (vue détaillée ou vignette), les proportions viennent du `viewBox`. `nb_points` est le nombre de cercles du dessin.
+- `lignes[].texte` est vide quand la ligne ne contient que la fin d'un mot coupé (la transcription `.txt` écrit alors « (suite du mot précédent) »).
+- `reglages` peut être omis (réglages enregistrés) ; une `selection` éventuelle est ignorée.
 - « … La phrase continue sur la plaquette 02 » : `suite_suivante`.
 - E7-g « Galerie » : une vignette par élément de `plaques` (le même `svg`, en petit).
 
-**Erreurs** : comme `/api/simulation` (sans la sélection).
+**Erreurs** : comme `/api/simulation` (sans la sélection, donc sans `SELECTION_INVALIDE` ni `SELECTION_HORS_LIMITES`).
 
 ### 4.12 `POST /api/generer` — lancer la génération (E6 → E8-p)
 
