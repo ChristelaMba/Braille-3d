@@ -237,17 +237,25 @@
 
   /* Sélection « toutes » / « 1-3 » / « 2,5,7 » -> liste de numéros */
   function lireSelection(sel, total) {
-    if (!sel || sel === "toutes") return Array.from({ length: total }, (_, i) => i + 1);
+    if (sel == null || (typeof sel === "string" && ["", "toutes"].includes(sel.trim().toLowerCase())))
+      return Array.from({ length: total }, (_, i) => i + 1);
+    const invalide = () => new ApiError(400, "SELECTION_INVALIDE", "Écrivez une plage (1-3) ou une liste (2, 5, 7).", "selection");
+    if (typeof sel !== "string") throw invalide();
     const nums = new Set();
-    for (const part of String(sel).split(",")) {
+    let horsLimites = false;
+    for (const part of sel.replace(/;/g, ",").split(",")) {
       const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
-      if (!m) throw new ApiError(400, "SELECTION_INVALIDE", "Écrivez une plage (1-3) ou une liste (2, 5, 7).", "selection");
+      if (!m) throw invalide();
       const a = +m[1], b = m[2] ? +m[2] : a;
-      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) nums.add(i);
+      if (b < a) throw invalide();                       // « 3-1 » n'est pas une plage
+      if (a < 1) horsLimites = true;                     // « 0 » : numéro hors limites
+      else for (let i = a; i <= Math.min(b, total + 1); i++) nums.add(i);
     }
     const liste = [...nums].sort((a, b) => a - b);
-    if (liste.some((n) => n < 1 || n > total))
-      throw new ApiError(400, "SELECTION_HORS_LIMITES", `Le chapitre ne compte que ${total} plaquettes. Saisissez des numéros entre 1 et ${total}.`, "selection");
+    if (horsLimites || liste.some((n) => n > total))
+      throw new ApiError(400, "SELECTION_HORS_LIMITES", total > 1
+        ? `Le chapitre ne compte que ${total} plaquettes. Saisissez des numéros entre 1 et ${total}.`
+        : "Le chapitre ne compte qu’une plaquette. Saisissez le numéro 1.", "selection");
     return liste;
   }
 
@@ -475,8 +483,9 @@
         cout_total_fcfa: Math.round(gr * n * reglages.prix_kg_fcfa / 1000),
         prix_kg_fcfa: reglages.prix_kg_fcfa, materiau: reglages.materiau,
         mise_en_page: mep,
-        caracteres_ignores: [...ignores],
-        avertissements: [...mep.avertissements, ...(ignores.size ? [`${ignores.size} caractère(s) non traduit(s) : ${[...ignores].join(" ")}`] : [])],
+        caracteres_ignores: [...ignores].sort(),
+        avertissements: [...mep.avertissements, ...(ignores.size
+          ? [`${ignores.size} caractère${ignores.size > 1 ? "s" : ""} non traduit${ignores.size > 1 ? "s" : ""} : ${[...ignores].sort().join(" ")}`] : [])],
       };
     },
 
@@ -505,6 +514,8 @@
 
     async generer(chapitre, reglages, selection, options) {
       await attendre();
+      if (Object.values(M.taches).some((t) => !t.annule && t.pas < t.nums.length))
+        throw new ApiError(409, "GENERATION_EN_COURS", "Une génération est déjà en cours. Attendez la fin ou annulez-la.", null);
       const ch = getChapitre(chapitre);
       const mep = verifOuErreur(reglages);
       const total = decouper(ch.blocs, mep.caracteres_par_ligne, mep.lignes_par_plaque).length;
@@ -545,6 +556,9 @@
       await attendre();
       const t = M.taches[tacheId];
       if (!t) throw new ApiError(404, "TACHE_INTROUVABLE", "Génération introuvable.", null);
+      if (t.annule) return { tache_id: tacheId, etat: "annule", message: "Génération annulée. Aucun fichier partiel n’a été conservé." };
+      if (t.pas >= t.nums.length)
+        return { tache_id: tacheId, etat: "termine", message: "La génération est déjà terminée : rien n’a été annulé." };
       t.annule = true;
       return { tache_id: tacheId, etat: "annule", message: "Génération annulée. Aucun fichier partiel n’a été conservé." };
     },

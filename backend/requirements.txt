@@ -16,3 +16,4 @@ python-docx    # .docx
 
 # developpement (tests) :
 pytest
+pytest-timeout   # un test bloque echoue apres 120 s (voir pytest.ini)

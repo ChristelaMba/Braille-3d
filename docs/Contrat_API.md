@@ -69,7 +69,7 @@ try {
 }
 ```
 
-Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
+Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `409` action impossible pour l’instant (génération déjà en cours), `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
 
 ---
 
@@ -407,6 +407,14 @@ Astuce mock : un fichier nommé `scan.pdf` déclenche `PDF_SANS_TEXTE` ; un .txt
 
 `selection` : `"toutes"`, une plage `"1-3"` ou une liste `"2, 5, 7"` (les trois boutons radio de E6). Le serveur fait le découpage complet (comme `generate(..., simulation=True)`) sans écrire de fichier.
 
+Règles de la sélection (celles de `parse_plaques` du moteur) :
+- `"toutes"`, `""` ou champ absent : toutes les plaques ; les majuscules et les espaces n'ont pas d'importance.
+- Numéros séparés par une virgule (ou un point-virgule), plages `a-b` avec `a ≤ b`, et mélange (`"1-3, 5"`). Les doublons sont ignorés et la réponse est triée.
+- `"3-1"`, `"abc"`, `"1,,2"`, un nombre décimal ou une valeur qui n'est pas du texte : `SELECTION_INVALIDE`.
+- `0` ou un numéro supérieur à `plaques_total` : `SELECTION_HORS_LIMITES`.
+
+`reglages` peut être omis : le serveur utilise alors les réglages enregistrés (§ 4.3).
+
 **Sortie 200**
 
 ```json
@@ -438,16 +446,23 @@ Correspondance avec E6 :
 - « Estimation : 2 plaquettes · Découpage réel : 3 plaquettes » : `plaques_estimees`, `plaques_total`.
 - Les durées, le filament et le coût portent sur les **plaques sélectionnées**.
 
-Calcul (F13) : grammes = volume (mm³) × densité / 1000 ; coût = grammes / 1000 × `prix_kg_fcfa`. Durée = `minutes_par_plaque` si > 0, sinon `minutes_per_plate`.
+Calcul (F13) : grammes = volume (mm³) × densité / 1000 ; coût = grammes / 1000 × `prix_kg_fcfa`. Durée = `minutes_par_plaque` si > 0, sinon `minutes_per_plate`. Le moteur calcule la durée et la masse d'une plaque pour le nombre moyen de points de **toutes** les plaques du chapitre (comme `generate`). Les grammes et les minutes d'une plaque sont arrondis à l'entier **avant** de calculer les totaux et le coût : `filament_total_g = filament_par_plaque_g × n`, `cout_total_fcfa = filament_total_g / 1000 × prix_kg_fcfa`, `duree_totale_min = duree_par_plaque_min × n` (n = nombre de plaques sélectionnées). L'écran affiche donc des totaux qui se recoupent.
+
+> Les valeurs de l'exemple ci-dessus (36 g, 2 160 FCFA) sont illustratives. Avec les réglages par défaut (plaque 170 × 170 mm, épaisseur 3 mm, PLA), le moteur calcule environ **65 g** par plaque (≈ 1 300 FCFA à 20 000 FCFA/kg). La durée de l'exemple (3 × 270 min = 13 h 30) est exacte quand `minutes_par_plaque = 270`.
+
+`avertissements` : ceux de la mise en page (§ 2.2), puis, s'il y en a, « 1 caractère non traduit : ※ » ou « 2 caractères non traduits : ※ ☃ » ; `caracteres_ignores` est trié par code Unicode.
 
 **Erreurs**
 
 | HTTP | `code` | Exemple de `message` | Écran |
 |---|---|---|---|
 | 400 | `SELECTION_INVALIDE` | Écrivez une plage (1-3) ou une liste (2, 5, 7). | E6 |
-| 400 | `SELECTION_HORS_LIMITES` | Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3. | E6-x |
+| 400 | `SELECTION_HORS_LIMITES` | Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3. (pour une seule plaquette : « Le chapitre ne compte qu’une plaquette. Saisissez le numéro 1. ») | E6-x |
 | 404 | `CHAPITRE_INTROUVABLE` | Chapitre 1 introuvable. Importez d’abord le cours. | E6 |
+| 400 | `PLATEAU_MANQUANT` / `IMPRIMANTE_INCONNUE` / `MATERIAU_INCONNU` / `REGLAGE_INVALIDE` | (voir § 4.6) | retour E5 |
 | 422 | `PLAQUE_HORS_PLATEAU` / `PLAQUE_TROP_PETITE` | (voir § 2.2) | retour E5 |
+
+Ordre des contrôles : chapitre (404), réglages (400), plaque impossible (422), puis sélection (400).
 
 ### 4.11 `POST /api/apercu` — aperçu des plaquettes (E7, E7-g)
 
@@ -485,10 +500,13 @@ Le serveur découpe le chapitre et produit, pour chaque plaque, le SVG (`plate_s
 ```
 
 - E7 « Vue détaillée » : `svg` (à insérer avec `innerHTML`), les sélecteurs « Texte en clair / Braille / Les deux » utilisent `lignes[].texte` et `lignes[].braille`.
+- `svg` est le dessin de `plate_svg` (1 unité = 1 mm, vu de dessus) avec `width="100%"` et sans hauteur : il s'adapte à la largeur de son conteneur (vue détaillée ou vignette), les proportions viennent du `viewBox`. `nb_points` est le nombre de cercles du dessin.
+- `lignes[].texte` est vide quand la ligne ne contient que la fin d'un mot coupé (la transcription `.txt` écrit alors « (suite du mot précédent) »).
+- `reglages` peut être omis (réglages enregistrés) ; une `selection` éventuelle est ignorée.
 - « … La phrase continue sur la plaquette 02 » : `suite_suivante`.
 - E7-g « Galerie » : une vignette par élément de `plaques` (le même `svg`, en petit).
 
-**Erreurs** : comme `/api/simulation` (sans la sélection).
+**Erreurs** : comme `/api/simulation` (sans la sélection, donc sans `SELECTION_INVALIDE` ni `SELECTION_HORS_LIMITES`).
 
 ### 4.12 `POST /api/generer` — lancer la génération (E6 → E8-p)
 
@@ -513,7 +531,11 @@ La génération des STL prend du temps (plusieurs secondes par plaque) : elle to
 { "tache_id": "a1b2c3", "plaques_a_generer": 3, "dossier": "plaques_CH1" }
 ```
 
-**Erreurs** : comme `/api/simulation`, plus `500 DOSSIER_INACCESSIBLE` (« Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier. »).
+Cases absentes de `options` : `apercu_svg`, `zip` = `true` ; `transcription` = la valeur des réglages. `couverture` est acceptée mais le moteur ne la gère pas encore (sans effet).
+
+**Une seule génération à la fois.** Si une génération est déjà `en_cours`, le serveur répond `409 GENERATION_EN_COURS` (« Une génération est déjà en cours. Attendez la fin ou annulez-la. »). Le front doit désactiver « Lancer » pendant E8-p.
+
+**Erreurs** : comme `/api/simulation`, plus `500 DOSSIER_INACCESSIBLE` (« Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier. ») et `409 GENERATION_EN_COURS`. Ces erreurs sont renvoyées tout de suite, avant qu'une tâche existe.
 
 ### 4.13 `GET /api/generer/{tache_id}` — avancement (E8-p, E8, E8-x)
 
@@ -564,7 +586,9 @@ E8 affiche les `stl` dans la liste principale et le reste sous « ▸ Autres fic
 
 **Après annulation** : `etat: "annule"`.
 
-`etat` ∈ `en_cours`, `termine`, `erreur`, `annule`. **Erreur HTTP** : `404 TACHE_INTROUVABLE`.
+`etat` ∈ `en_cours`, `termine`, `erreur`, `annule`. **Erreur HTTP** : `404 TACHE_INTROUVABLE` (« Génération introuvable. »).
+
+Précisions : `plaque_courante` est la **position** dans la sélection (1 = première plaque à générer), pas le numéro de la plaque. `progression` reste ≤ 99 tant que l'état est `en_cours` (fiche et archive pas encore écrites) et vaut 100 à `termine`. `fichiers` est vide tant que l'état n'est pas `termine`. Les tâches ne survivent pas à un redémarrage du serveur.
 
 ### 4.14 `POST /api/generer/{tache_id}/annuler`
 
@@ -574,7 +598,9 @@ E8 affiche les `stl` dans la liste principale et le reste sous « ▸ Autres fic
 { "tache_id": "a1b2c3", "etat": "annule", "message": "Génération annulée. Aucun fichier partiel n’a été conservé." }
 ```
 
-Le serveur arrête après la plaque en cours et supprime les fichiers déjà écrits.
+Le serveur arrête après la plaque en cours et supprime les fichiers déjà écrits ; **il ne répond qu'une fois le dossier nettoyé** (cela peut prendre le temps d'une plaque). Une génération précédente du même chapitre n'est pas touchée.
+
+Si la tâche n'est plus `en_cours`, rien n'est annulé : réponse 200 avec son `etat` réel (`termine`, `erreur` ou `annule`) et un `message` qui le dit (par ex. « La génération est déjà terminée : rien n’a été annulé. »). **Erreur** : `404 TACHE_INTROUVABLE`.
 
 ### 4.15 `GET /api/chapitres` — liste des chapitres (E1, E2, E2-v)
 
@@ -668,13 +694,17 @@ Ouvre le dossier `plaques_CHn` dans l'explorateur Windows (`os.startfile`). Ça 
 
 Téléchargement de `CHn_plaques.zip` (STL, SVG, TXT, fiche, récapitulatif). Si le zip n'existe pas encore, le serveur le crée à la volée.
 
+**Erreur** : `404 CHAPITRE_INTROUVABLE` si le chapitre n'existe pas **ou n'a pas encore été généré**.
+
 ### 4.21 `GET /api/chapitres/{n}/fiche` — fiche d'impression
 
 Renvoie la fiche d'impression (F12) en **page HTML imprimable** (`text/html`). Le front l'ouvre dans un nouvel onglet ; « Exporter la fiche (PDF) » = imprimer la page en PDF depuis le navigateur (`window.print()`). Pas besoin de bibliothèque PDF.
 
+**Erreurs** : `404 CHAPITRE_INTROUVABLE` (inconnu ou pas encore généré), `404 FICHIER_INTROUVABLE`.
+
 ### 4.22 `GET /api/fichiers/{n}/{nom}`
 
-Téléchargement d'un fichier du dossier `plaques_CHn` (STL, SVG, TXT, MD). Le serveur n'accepte qu'un nom simple (`os.path.basename`) pour qu'on ne puisse pas lire un autre dossier.
+Téléchargement d'un fichier du dossier `plaques_CHn` (STL, SVG, TXT, MD). Le serveur n'accepte qu'un nom simple (ni `/`, ni `\`, ni `:`, ni `..`) et seulement les extensions `.stl .svg .txt .md .zip`, pour qu'on ne puisse pas lire un autre dossier. Tout refus (chemin détourné, extension, fichier absent, chapitre pas généré) donne la même réponse `404 FICHIER_INTROUVABLE`. Le fichier est servi en pièce jointe (`Content-Disposition: attachment`).
 
 Pour la plaque de calibrage : `{n}` vaut `calibrage` (`/api/fichiers/calibrage/CALIBRAGE.stl`).
 
@@ -822,6 +852,7 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `FICHIER_INTROUVABLE` | 404 | téléchargements |
 | `TACHE_INTROUVABLE` | 404 | génération |
 | `DOSSIER_INACCESSIBLE` | 500 | génération |
+| `GENERATION_EN_COURS` | 409 | génération (une seule à la fois) |
 | `GENERATION_ECHOUEE` | dans `erreur` (pas en HTTP) | avancement de la génération |
 | `BANDE_INVALIDE` | 400 | calibrage |
 | `ADRESSE_INVALIDE` | 400 | imprimante |
