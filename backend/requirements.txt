@@ -7,7 +7,7 @@ mapbox_earcut
 fastapi
 uvicorn
 python-multipart   # reception des fichiers (formulaires multipart)
-httpx  # client de test FastAPI
+httpx  # client de l’imprimante (OctoPrint) et client de test FastAPI
 # lecture des cours
 pypdf          # .pdf
 python-docx    # .docx
