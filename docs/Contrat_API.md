@@ -71,7 +71,7 @@ try {
 }
 ```
 
-Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `409` action impossible pour l’instant (génération déjà en cours), `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
+Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `409` action impossible pour l’instant (génération déjà en cours, imprimante occupée), `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
 
 ---
 
@@ -769,7 +769,11 @@ Reprise de `/api/printer/test` de `braille-3d-studio`, en JSON.
 { "type": "octoprint", "url": "http://192.168.1.50", "cle_api": "" }
 ```
 
-`type` ∈ `octoprint`, `moonraker` (Klipper).
+`type` ∈ `octoprint` (défaut), `moonraker` (Klipper). `url` : adresse `http://` ou `https://` (un `/` final est retiré ; pas de nom d'utilisateur ni de mot de passe dans l'adresse). `cle_api` : facultative (OctoPrint la demande presque toujours).
+
+Le serveur interroge `GET {url}/api/version` (OctoPrint) ou `GET {url}/server/info` (Moonraker) avec l'en-tête `X-Api-Key`, en 6 secondes au plus. `version` est le numéro annoncé par l'imprimante.
+
+**La clé API n'est jamais enregistrée, ni renvoyée dans une réponse, ni écrite dans les journaux du serveur.**
 
 **Sortie 200**
 
@@ -778,7 +782,11 @@ Reprise de `/api/printer/test` de `braille-3d-studio`, en JSON.
   "message": "Connexion réussie. L’imprimante répond sur le réseau local." }
 ```
 
-**Erreurs** : `400 ADRESSE_INVALIDE`, `502 IMPRIMANTE_INACCESSIBLE` (« Imprimante inaccessible sur http://… Vérifiez qu’elle est allumée et sur le même réseau. »).
+**Erreurs**
+- `400 ADRESSE_INVALIDE` (« Indiquez une adresse comme http://192.168.1.50 ou http://octopi.local », `champ` `url`).
+- `400 REGLAGE_INVALIDE` : `type` inconnu ou `cle_api` illisible (`champ` = `type` ou `cle_api`).
+- `502 IMPRIMANTE_INACCESSIBLE` (« Imprimante inaccessible sur http://… Vérifiez qu’elle est allumée et sur le même réseau. », `champ` `url`) : machine éteinte, délai dépassé, erreur du serveur, ou une autre page web a répondu.
+- `502 CLE_API_REFUSEE` (« La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint. », `champ` `cle_api`) : l'imprimante répond 401 ou 403.
 
 Astuce mock : une adresse qui contient « erreur » déclenche `IMPRIMANTE_INACCESSIBLE`.
 
@@ -809,7 +817,19 @@ Reprise de `/api/print-3d` de `braille-3d-studio` : découpe en G-code avec Prus
 }
 ```
 
-**Erreurs** : `400 AUCUN_FICHIER`, `404 CHAPITRE_INTROUVABLE`, `500 TRANCHEUR_ABSENT` (« PrusaSlicer n’est pas installé sur cet ordinateur. Téléchargez les STL et ouvrez-les dans votre trancheur. »), `500 DECOUPE_ECHOUEE`, `502 IMPRIMANTE_INACCESSIBLE`.
+`fichiers` : noms de STL du dossier `plaques_CHn` (les doublons sont ignorés). `demarrer` vaut `true` si absent. **Avec plusieurs fichiers, seul le premier démarre l'impression** (les autres attendent dans la file d'OctoPrint) ; le `message` devient « 3 fichier(s) envoyé(s) sur http://…, impression de la première plaquette démarrée. » (ou « … (file d’attente). » si `demarrer` vaut `false`). Les G-code sont créés dans un dossier temporaire, supprimé ensuite : ils ne restent pas dans `plaques_CHn`.
+
+Le serveur découpe d'abord chaque STL, puis envoie le G-code (`POST {url}/api/files/local` pour OctoPrint, `POST {url}/server/files/upload` pour Moonraker), un fichier après l'autre, 60 secondes au plus par fichier. Si l'envoi s'interrompt, l'erreur 502 ajoute « N fichier(s) avaient déjà été envoyés. » : les fichiers partis restent sur l'imprimante.
+
+**Erreurs**
+- `404 CHAPITRE_INTROUVABLE` (inconnu ou pas encore généré).
+- `400 AUCUN_FICHIER` (« Choisissez au moins une plaquette à envoyer. », `champ` `fichiers`).
+- `404 FICHIER_INTROUVABLE` : un nom n'est pas un STL de ce chapitre (`champ` `fichiers` ; rien n'est envoyé).
+- `400 ADRESSE_INVALIDE`, `400 REGLAGE_INVALIDE` (`type`, `cle_api`, `fichiers`, `demarrer`).
+- `500 TRANCHEUR_ABSENT` (« PrusaSlicer n’est pas installé sur cet ordinateur. Téléchargez les STL et ouvrez-les dans votre trancheur. »). Le serveur cherche `prusa-slicer` ou `prusa-slicer-console` dans le PATH, ou le programme indiqué par la variable d'environnement `PRUSA_SLICER`.
+- `500 DECOUPE_ECHOUEE` (« La découpe de « CH1_Plaque_1.stl » en G-code a échoué. … »).
+- `502 IMPRIMANTE_INACCESSIBLE`, `502 CLE_API_REFUSEE` (comme au § 4.25).
+- `409 IMPRIMANTE_OCCUPEE` (« L’imprimante est déjà en train d’imprimer. », `champ` `null`) : OctoPrint répond 409 (imprimante en cours d'impression ou fichier verrouillé). Même ajout « N fichier(s) avaient déjà été envoyés. » si l'envoi était commencé. Le front propose d'attendre la fin de l'impression ou de décocher « Démarrer l'impression ».
 
 ---
 
@@ -871,6 +891,8 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `GENERATION_EN_COURS` | 409 | génération (une seule à la fois), suppression d'un chapitre en cours de génération |
 | `CALIBRAGE_ECHOUE` | 500 | calibrage |
 | `GENERATION_ECHOUEE` | dans `erreur` (pas en HTTP) | avancement de la génération |
+| `CLE_API_REFUSEE` | 502 | imprimante |
+| `IMPRIMANTE_OCCUPEE` | 409 | imprimante (envoi) |
 | `BANDE_INVALIDE` | 400 | calibrage |
 | `ADRESSE_INVALIDE` | 400 | imprimante |
 | `AUCUN_FICHIER` | 400 | imprimante |

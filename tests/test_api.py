@@ -2203,3 +2203,445 @@ ROUTES_JSON = [("post", "/api/generer"), ("post", "/api/simulation"), ("post", "
 def test_corps_json_invalide_donne_un_400_du_contrat(methode, url, contenu):
     r = getattr(client, methode)(url, content=contenu, headers={"Content-Type": "application/json"})
     verifier_erreur(r, 400, "REGLAGE_INVALIDE", None, "Envoyez la requête au format JSON (un objet).")
+
+
+# ======================================================================
+# 4.25 et 4.26  Imprimante (faux serveur OctoPrint / Moonraker, aucun appel réseau)
+# ======================================================================
+import logging
+import re as _re
+import subprocess
+
+import httpx
+
+URL = "http://192.168.1.50"
+CLE = "CLE-SECRETE-0123456789ABCDEF"
+MSG_INACCESSIBLE = "Imprimante inaccessible sur http://192.168.1.50. Vérifiez qu’elle est allumée et sur le même réseau."
+MSG_ADRESSE = "Indiquez une adresse comme http://192.168.1.50 ou http://octopi.local"
+MSG_CLE_REFUSEE = "La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint."
+MSG_OCCUPEE = "L’imprimante est déjà en train d’imprimer."
+MSG_TRANCHEUR = ("PrusaSlicer n’est pas installé sur cet ordinateur. "
+                 "Téléchargez les STL et ouvrez-les dans votre trancheur.")
+
+
+class FauxServeur:
+    """Imprimante imaginaire : répond comme OctoPrint (ou Moonraker) à travers httpx.MockTransport.
+    `mode` : ok | cle_refusee | injoignable | delai | erreur_500 | pas_une_imprimante | occupee."""
+
+    def __init__(self, type_="octoprint", cle=CLE):
+        self.type, self.cle, self.mode = type_, cle, "ok"
+        self.requetes, self.fichiers_recus = [], []
+
+    def client(self):
+        return httpx.Client(transport=httpx.MockTransport(self.repondre), timeout=httpx.Timeout(6.0))
+
+    def repondre(self, requete):
+        self.requetes.append(requete)
+        if self.mode == "injoignable":
+            raise httpx.ConnectError("connexion refusée", request=requete)
+        if self.mode == "delai":
+            raise httpx.ReadTimeout("délai dépassé", request=requete)
+        if self.mode == "erreur_500":
+            return httpx.Response(500, text="Internal Server Error")
+        if self.mode == "pas_une_imprimante":
+            return httpx.Response(200, text="<html>Bienvenue sur la box</html>")
+        if self.mode == "cle_refusee" or (self.type == "octoprint" and requete.headers.get("x-api-key") != self.cle):
+            return httpx.Response(403 if self.mode == "cle_refusee" else 401, text="Forbidden")
+        chemin = requete.url.path
+        if self.type == "octoprint" and chemin == "/api/version" and requete.method == "GET":
+            return httpx.Response(200, json={"api": "0.1", "server": "1.10.2", "text": "OctoPrint 1.10.2"})
+        if self.type == "moonraker" and chemin == "/server/info" and requete.method == "GET":
+            return httpx.Response(200, json={"result": {"klippy_state": "ready", "moonraker_version": "v0.8.0"}})
+        envoi = {"octoprint": "/api/files/local", "moonraker": "/server/files/upload"}[self.type]
+        if chemin == envoi and requete.method == "POST":
+            if self.mode == "occupee":
+                return httpx.Response(409, json={"error": "Printer is not operational"})
+            corps = requete.content
+            nom = _re.search(rb'filename="([^"]+)"', corps)[1].decode()
+            champs = {m[1].decode(): m[2].decode() for m in
+                      _re.finditer(rb'name="(print|select)"\r\n\r\n([^\r]*)\r\n', corps)}
+            self.fichiers_recus.append({"nom": nom, "octets": len(corps), **champs,
+                                        "gcode": corps.split(b"\r\n\r\n", 1)[1]})
+            return httpx.Response(201, json={"done": True})
+        return httpx.Response(404, text="Not Found")
+
+
+@pytest.fixture
+def imprimante(monkeypatch):
+    faux = FauxServeur()
+    monkeypatch.setattr(main, "creer_client_http", faux.client)
+    return faux
+
+
+@pytest.fixture(autouse=True)
+def pas_de_vrai_reseau(monkeypatch):
+    """Tout test qui n'installe pas un faux serveur échoue au lieu d'appeler une vraie imprimante."""
+    def interdit():
+        raise AssertionError("appel réseau réel vers l'imprimante")
+    monkeypatch.setattr(main, "creer_client_http", interdit)
+
+
+@pytest.fixture
+def trancheur(monkeypatch):
+    """Faux PrusaSlicer : écrit un G-code contenant le nom du STL."""
+    appels = []
+
+    def decoupe(exe, stl, gcode):
+        appels.append((exe, stl.name, gcode.name))
+        gcode.write_text(f"; G-code de {stl.name}\nG28\n", encoding="utf-8")
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: "prusa-slicer")
+    monkeypatch.setattr(main, "decouper_gcode", decoupe)
+    return appels
+
+
+def sonder(**corps):
+    return client.post("/api/imprimante/test", json={"type": "octoprint", "url": URL, "cle_api": CLE, **corps})
+
+
+def envoyer(**corps):
+    base = {"chapitre": "1", "fichiers": ["CH1_Plaque_1.stl"], "type": "octoprint", "url": URL,
+            "cle_api": CLE, "demarrer": True}
+    return client.post("/api/imprimante/envoyer", json={**base, **corps})
+
+
+# ---------------------------------------------------------------- 4.25 test de connexion
+def test_connexion_octoprint_reussie(imprimante):
+    r = sonder()
+    assert r.status_code == 200
+    assert r.json() == {"statut": "en_ligne", "type": "octoprint", "version": "1.10.2",
+                        "message": "Connexion réussie. L’imprimante répond sur le réseau local."}
+    assert len(imprimante.requetes) == 1
+    appel = imprimante.requetes[0]
+    assert (appel.method, str(appel.url), appel.headers["x-api-key"]) == ("GET", URL + "/api/version", CLE)
+
+
+def test_connexion_moonraker_reussie(imprimante):
+    imprimante.type = "moonraker"
+    r = sonder(type="moonraker")
+    assert r.status_code == 200 and r.json()["type"] == "moonraker" and r.json()["version"] == "v0.8.0"
+    assert str(imprimante.requetes[0].url) == URL + "/server/info"
+
+
+def test_connexion_type_par_defaut_octoprint_et_adresse_nettoyee(imprimante):
+    r = client.post("/api/imprimante/test", json={"url": "  http://octopi.local:5000/ ", "cle_api": CLE})
+    assert r.status_code == 200 and r.json()["type"] == "octoprint"
+    assert str(imprimante.requetes[0].url) == "http://octopi.local:5000/api/version"
+    imprimante.requetes.clear()
+    client.post("/api/imprimante/test", json={"url": "https://exemple.org/octoprint/", "cle_api": CLE})
+    assert str(imprimante.requetes[0].url) == "https://exemple.org/octoprint/api/version"     # derrière un proxy
+
+
+def test_connexion_sans_cle_api_pour_moonraker(imprimante):
+    imprimante.type = "moonraker"
+    assert sonder(type="moonraker", cle_api="").status_code == 200
+    assert "x-api-key" not in imprimante.requetes[0].headers
+    assert client.post("/api/imprimante/test", json={"type": "moonraker", "url": URL}).status_code == 200
+
+
+def test_connexion_imprimante_injoignable(imprimante):
+    imprimante.mode = "injoignable"
+    verifier_erreur(sonder(), 502, "IMPRIMANTE_INACCESSIBLE", "url", MSG_INACCESSIBLE)
+
+
+def test_connexion_delai_depasse(imprimante):
+    imprimante.mode = "delai"
+    verifier_erreur(sonder(), 502, "IMPRIMANTE_INACCESSIBLE", "url", MSG_INACCESSIBLE)
+
+
+def test_connexion_cle_api_refusee(imprimante):
+    imprimante.mode = "cle_refusee"
+    verifier_erreur(sonder(), 502, "CLE_API_REFUSEE", "cle_api", MSG_CLE_REFUSEE)
+    imprimante.mode = "ok"
+    verifier_erreur(sonder(cle_api="mauvaise-cle"), 502, "CLE_API_REFUSEE", "cle_api", MSG_CLE_REFUSEE)
+    verifier_erreur(sonder(cle_api=""), 502, "CLE_API_REFUSEE", "cle_api")
+
+
+@pytest.mark.parametrize("mode", ["erreur_500", "pas_une_imprimante"])
+def test_connexion_reponse_inattendue(mode, imprimante):
+    imprimante.mode = mode
+    verifier_erreur(sonder(), 502, "IMPRIMANTE_INACCESSIBLE", "url", MSG_INACCESSIBLE)
+
+
+@pytest.mark.parametrize("url", [None, "", "   ", 5, "192.168.1.50", "ftp://192.168.1.50", "http://", "http:///x",
+                                 "javascript:alert(1)", "http://un domaine.local", "http://h:99999",
+                                 "http://h:abc", "http://moi:secret@192.168.1.50", "http://h/?a=1", "http://h/#x",
+                                 "http://" + "a" * 300, "file:///etc/passwd"])
+def test_connexion_adresse_invalide(url, imprimante):
+    verifier_erreur(client.post("/api/imprimante/test", json={"type": "octoprint", "url": url, "cle_api": CLE}),
+                    400, "ADRESSE_INVALIDE", "url", MSG_ADRESSE)
+    assert imprimante.requetes == []                                   # aucune requête n'est partie
+
+
+def test_connexion_adresse_absente(imprimante):
+    verifier_erreur(client.post("/api/imprimante/test", json={"type": "octoprint"}), 400, "ADRESSE_INVALIDE", "url")
+
+
+@pytest.mark.parametrize("corps, champ", [({"type": "pronterface"}, "type"), ({"type": 3}, "type"),
+                                          ({"cle_api": 12}, "cle_api"), ({"cle_api": "a\nb"}, "cle_api"),
+                                          ({"cle_api": "x" * 201}, "cle_api")])
+def test_connexion_autres_valeurs_invalides(corps, champ, imprimante):
+    verifier_erreur(sonder(**corps), 400, "REGLAGE_INVALIDE", champ)
+    assert imprimante.requetes == []
+
+
+# ---------------------------------------------------------------- 4.26 envoi
+def test_envoi_d_une_plaque_octoprint(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    r = envoyer()
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "statut": "envoye",
+        "envois": [{"fichier": "CH1_Plaque_1.stl", "gcode": "CH1_Plaque_1.gcode", "etat": "envoye"}],
+        "message": "1 fichier(s) envoyé(s) sur http://192.168.1.50, impression démarrée."}
+    assert trancheur == [("prusa-slicer", "CH1_Plaque_1.stl", "CH1_Plaque_1.gcode")]
+    recu, = imprimante.fichiers_recus
+    assert recu["nom"] == "CH1_Plaque_1.gcode" and recu["print"] == "true" and recu["select"] == "true"
+    assert b"G-code de CH1_Plaque_1.stl" in recu["gcode"]
+    appel = imprimante.requetes[0]
+    assert (appel.method, str(appel.url), appel.headers["x-api-key"]) == ("POST", URL + "/api/files/local", CLE)
+
+
+def test_envoi_sans_demarrer_l_impression(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    r = envoyer(demarrer=False)
+    assert r.json()["message"] == "1 fichier(s) envoyé(s) sur http://192.168.1.50 (file d’attente)."
+    assert imprimante.fichiers_recus[0]["print"] == "false" and imprimante.fichiers_recus[0]["select"] == "false"
+    envoyer(demarrer=None) if False else None
+    assert envoyer().json()["statut"] == "envoye"                      # demarrer vaut true par défaut
+    r = client.post("/api/imprimante/envoyer", json={"chapitre": "1", "fichiers": ["CH1_Plaque_1.stl"], "url": URL,
+                                                     "cle_api": CLE})
+    assert r.status_code == 200 and imprimante.fichiers_recus[-1]["print"] == "true"
+
+
+def test_envoi_de_plusieurs_plaques_seule_la_premiere_demarre(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    r = envoyer(fichiers=["CH1_Plaque_2.stl", "CH1_Plaque_1.stl", "CH1_Plaque_2.stl", "CH1_Plaque_3.stl"])
+    assert r.status_code == 200
+    assert [e["fichier"] for e in r.json()["envois"]] == ["CH1_Plaque_2.stl", "CH1_Plaque_1.stl", "CH1_Plaque_3.stl"]
+    assert r.json()["message"] == \
+        "3 fichier(s) envoyé(s) sur http://192.168.1.50, impression de la première plaquette démarrée."
+    assert [f["print"] for f in imprimante.fichiers_recus] == ["true", "false", "false"]
+    assert [f["nom"] for f in imprimante.fichiers_recus] == \
+        ["CH1_Plaque_2.gcode", "CH1_Plaque_1.gcode", "CH1_Plaque_3.gcode"]
+
+
+def test_envoi_moonraker(faux_stl, trancheur, imprimante):
+    imprimante.type = "moonraker"
+    chapitre_genere()
+    r = envoyer(type="moonraker", cle_api="")
+    assert r.status_code == 200
+    assert str(imprimante.requetes[0].url) == URL + "/server/files/upload"
+    assert imprimante.fichiers_recus[0]["print"] == "true" and "x-api-key" not in imprimante.requetes[0].headers
+
+
+def test_envoi_les_gcode_ne_restent_pas_sur_le_disque(faux_stl, trancheur, imprimante, donnees):
+    chapitre_genere()
+    avant = noms(donnees / "plaques_CH1")
+    envoyer()
+    assert noms(donnees / "plaques_CH1") == avant                      # aucun .gcode dans le dossier du chapitre
+    assert not list(donnees.rglob("*.gcode"))
+
+
+@pytest.mark.parametrize("mode, code, champ", [("injoignable", "IMPRIMANTE_INACCESSIBLE", "url"),
+                                                ("delai", "IMPRIMANTE_INACCESSIBLE", "url"),
+                                                ("cle_refusee", "CLE_API_REFUSEE", "cle_api"),
+                                                ("erreur_500", "IMPRIMANTE_INACCESSIBLE", "url")])
+def test_envoi_erreurs_de_l_imprimante(mode, code, champ, faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    imprimante.mode = mode
+    r = envoyer()
+    verifier_erreur(r, 502, code, champ, MSG_INACCESSIBLE if code == "IMPRIMANTE_INACCESSIBLE" else MSG_CLE_REFUSEE)
+    assert imprimante.fichiers_recus == []
+
+
+def test_envoi_imprimante_occupee(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    imprimante.mode = "occupee"
+    verifier_erreur(envoyer(), 409, "IMPRIMANTE_OCCUPEE", None, MSG_OCCUPEE)
+    assert imprimante.fichiers_recus == []
+    imprimante.mode = "ok"
+    assert envoyer().status_code == 200                                # elle a fini : l'envoi repasse
+
+
+def test_envoi_imprimante_occupee_apres_un_premier_fichier(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    ok = imprimante.repondre
+    deja = []
+
+    def occupee_au_deuxieme(requete):
+        if deja:
+            return httpx.Response(409, json={"error": "busy"})
+        deja.append(1)
+        return ok(requete)
+    main.creer_client_http = lambda: httpx.Client(transport=httpx.MockTransport(occupee_au_deuxieme))
+    r = envoyer(fichiers=["CH1_Plaque_1.stl", "CH1_Plaque_2.stl"])
+    verifier_erreur(r, 409, "IMPRIMANTE_OCCUPEE", None, MSG_OCCUPEE + " 1 fichier(s) avaient déjà été envoyés.")
+
+
+def test_le_test_de_connexion_ne_confond_pas_409_et_inaccessible(imprimante, monkeypatch):
+    monkeypatch.setattr(main, "creer_client_http", lambda: httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(409, text="conflit"))))
+    verifier_erreur(sonder(), 409, "IMPRIMANTE_OCCUPEE", None, MSG_OCCUPEE)
+
+
+def test_envoi_cle_api_fausse_au_moment_de_l_envoi(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    verifier_erreur(envoyer(cle_api="pas-la-bonne"), 502, "CLE_API_REFUSEE", "cle_api", MSG_CLE_REFUSEE)
+
+
+def test_envoi_interrompu_signale_les_fichiers_deja_partis(faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    envoyes = []
+    ok = imprimante.repondre
+
+    def coupe_au_deuxieme(requete):
+        if len(envoyes) == 1:
+            raise httpx.ConnectError("réseau coupé", request=requete)
+        envoyes.append(1)
+        return ok(requete)
+    imprimante.client = lambda: httpx.Client(transport=httpx.MockTransport(coupe_au_deuxieme))
+    main.creer_client_http = imprimante.client                         # (monkeypatch du fixture : restauré à la fin)
+    r = envoyer(fichiers=["CH1_Plaque_1.stl", "CH1_Plaque_2.stl", "CH1_Plaque_3.stl"])
+    verifier_erreur(r, 502, "IMPRIMANTE_INACCESSIBLE", "url", MSG_INACCESSIBLE + " 1 fichier(s) avaient déjà été envoyés.")
+    assert [f["nom"] for f in imprimante.fichiers_recus] == ["CH1_Plaque_1.gcode"]
+
+
+def test_envoi_trancheur_absent(faux_stl, imprimante, monkeypatch):
+    chapitre_genere()
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: None)
+    verifier_erreur(envoyer(), 500, "TRANCHEUR_ABSENT", None, MSG_TRANCHEUR)
+    assert imprimante.requetes == []                                   # on ne contacte pas l'imprimante pour rien
+
+
+def test_envoi_trancheur_disparu_pendant_la_decoupe(faux_stl, imprimante, monkeypatch):
+    chapitre_genere()
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: "prusa-slicer")
+
+    def disparu(*a):
+        raise FileNotFoundError("prusa-slicer")
+    monkeypatch.setattr(main, "decouper_gcode", disparu)
+    verifier_erreur(envoyer(), 500, "TRANCHEUR_ABSENT", None, MSG_TRANCHEUR)
+
+
+@pytest.mark.parametrize("panne", [subprocess.CalledProcessError(1, "prusa-slicer", stderr=b"Erreur C:\\secret"),
+                                   subprocess.TimeoutExpired("prusa-slicer", 600), PermissionError("refusé")])
+def test_envoi_decoupe_echouee(panne, faux_stl, imprimante, monkeypatch):
+    chapitre_genere()
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: "prusa-slicer")
+
+    def echoue(*a):
+        raise panne
+    monkeypatch.setattr(main, "decouper_gcode", echoue)
+    r = verifier_erreur(envoyer(), 500, "DECOUPE_ECHOUEE", "fichiers") or None
+    assert "C:\\secret" not in client.post("/api/imprimante/envoyer", json={
+        "chapitre": "1", "fichiers": ["CH1_Plaque_1.stl"], "url": URL}).text      # pas de sortie du trancheur
+    assert imprimante.requetes == []
+
+
+def test_envoi_decoupe_qui_ne_produit_rien(faux_stl, imprimante, monkeypatch):
+    chapitre_genere()
+    monkeypatch.setattr(main, "trouver_trancheur", lambda: "prusa-slicer")
+    monkeypatch.setattr(main, "decouper_gcode", lambda exe, stl, gcode: None)     # pas de fichier .gcode
+    verifier_erreur(envoyer(), 500, "DECOUPE_ECHOUEE", "fichiers",
+                    "La découpe de « CH1_Plaque_1.stl » en G-code a échoué. "
+                    "Vérifiez PrusaSlicer, ou téléchargez le STL et ouvrez-le dans votre trancheur.")
+
+
+def test_la_commande_du_trancheur_est_celle_du_contrat(monkeypatch, tmp_path):
+    appels = []
+    monkeypatch.setattr(main.subprocess, "run", lambda cmd, **kw: appels.append((cmd, kw)))
+    main.decouper_gcode("C:/PrusaSlicer/prusa-slicer.exe", tmp_path / "a.stl", tmp_path / "a.gcode")
+    cmd, kw = appels[0]
+    assert cmd == ["C:/PrusaSlicer/prusa-slicer.exe", "--export-gcode", "--layer-height", "0.12",
+                   "-o", str(tmp_path / "a.gcode"), str(tmp_path / "a.stl")]
+    assert kw["check"] is True and kw["capture_output"] is True and kw["timeout"] == 600 and "shell" not in kw
+
+
+def test_trouver_le_trancheur(monkeypatch):
+    monkeypatch.delenv("PRUSA_SLICER", raising=False)
+    monkeypatch.setattr(main.shutil, "which", lambda nom: "/usr/bin/prusa-slicer" if nom == "prusa-slicer" else None)
+    assert main.trouver_trancheur() == "/usr/bin/prusa-slicer"
+    monkeypatch.setattr(main.shutil, "which", lambda nom: None)
+    assert main.trouver_trancheur() is None
+    monkeypatch.setenv("PRUSA_SLICER", "D:/outils/prusa.exe")
+    assert main.trouver_trancheur() == "D:/outils/prusa.exe"
+
+
+def test_envoi_erreurs_de_saisie(faux_stl, trancheur, imprimante):
+    verifier_erreur(envoyer(chapitre="9"), 404, "CHAPITRE_INTROUVABLE", "chapitre",
+                    "Chapitre 9 introuvable. Importez d’abord le cours.")
+    creer_cours()
+    verifier_erreur(envoyer(), 404, "CHAPITRE_INTROUVABLE", "chapitre")          # importé, pas généré
+    generer(chapitre="1")
+    verifier_erreur(envoyer(fichiers=[]), 400, "AUCUN_FICHIER", "fichiers", "Choisissez au moins une plaquette à envoyer.")
+    verifier_erreur(client.post("/api/imprimante/envoyer", json={"chapitre": "1", "url": URL}),
+                    400, "AUCUN_FICHIER", "fichiers")
+    verifier_erreur(envoyer(fichiers="CH1_Plaque_1.stl"), 400, "REGLAGE_INVALIDE", "fichiers")
+    verifier_erreur(envoyer(fichiers=[1]), 400, "REGLAGE_INVALIDE", "fichiers")
+    verifier_erreur(envoyer(url="pas une adresse"), 400, "ADRESSE_INVALIDE", "url", MSG_ADRESSE)
+    verifier_erreur(envoyer(type="pronterface"), 400, "REGLAGE_INVALIDE", "type")
+    verifier_erreur(envoyer(demarrer="oui"), 400, "REGLAGE_INVALIDE", "demarrer")
+    verifier_erreur(envoyer(cle_api=7), 400, "REGLAGE_INVALIDE", "cle_api")
+    assert imprimante.requetes == [] and imprimante.fichiers_recus == []
+
+
+@pytest.mark.parametrize("nom", ["CH1_Plaque_9.stl", "CH1_Plaque_1.svg", "CH1_Plaque_1.txt", "CH1_plaques.zip",
+                                 "atelier.json", "../atelier.json", "..\\atelier.json", "sous/CH1_Plaque_1.stl",
+                                 "C:\\Windows\\x.stl", "/etc/passwd", "..", ""])
+def test_envoi_seuls_les_stl_du_chapitre(nom, faux_stl, trancheur, imprimante):
+    chapitre_genere()
+    r = envoyer(fichiers=["CH1_Plaque_1.stl", nom])                      # un nom refusé annule tout l'envoi
+    assert r.status_code == 404 and r.json()["detail"]["code"] == "FICHIER_INTROUVABLE"
+    assert r.json()["detail"]["champ"] == "fichiers"
+    assert imprimante.requetes == [] and trancheur == []
+
+
+def test_envoi_pendant_une_generation_est_possible(controle, trancheur, imprimante):
+    controle.tout_ouvrir()
+    chapitre_genere("# Deux\n\nUn texte.", chapitre="2")
+    controle.fermer()
+    creer_cours()
+    tid = lancer(chapitre="1").json()["tache_id"]
+    controle.attendre_plaque()
+    assert envoyer(chapitre="2", fichiers=["CH2_Plaque_1.stl"]).status_code == 200
+    fil, _ = annuler_en_arriere_plan(tid)
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+
+
+# ---------------------------------------------------------------- la clé API ne fuit jamais
+def toutes_les_reponses_et_journaux(faux_stl, trancheur, imprimante, caplog):
+    chapitre_genere()
+    caplog.set_level(logging.DEBUG)
+    textes = []
+    for mode in ("ok", "cle_refusee", "injoignable", "delai", "erreur_500", "pas_une_imprimante", "occupee"):
+        imprimante.mode = mode
+        for r in (sonder(), envoyer(), envoyer(demarrer=False), sonder(url="n'importe quoi"),
+                  envoyer(fichiers=["inconnu.stl"]), sonder(type="x")):
+            textes.append(r.text)
+            textes.append(str(dict(r.headers)))
+    imprimante.mode = "ok"
+    imprimante.type = "moonraker"
+    textes.append(sonder(type="moonraker").text)
+    return textes
+
+
+def test_la_cle_api_n_apparait_ni_dans_les_reponses_ni_dans_les_journaux(faux_stl, trancheur, imprimante, caplog):
+    textes = toutes_les_reponses_et_journaux(faux_stl, trancheur, imprimante, caplog)
+    assert len(textes) > 40
+    assert not [t for t in textes if CLE in t or CLE.lower() in t.lower()]
+    journal_complet = caplog.text + " ".join(r.getMessage() for r in caplog.records) \
+        + " ".join(str(r.args) for r in caplog.records)
+    assert "imprimante" in journal_complet.lower()                       # les incidents sont bien journalisés…
+    assert CLE not in journal_complet and CLE[:10] not in journal_complet   # …sans la clé
+
+
+def test_la_cle_api_n_est_pas_enregistree(faux_stl, trancheur, imprimante, donnees):
+    chapitre_genere()
+    sonder()
+    envoyer()
+    for fichier in donnees.rglob("*"):
+        if fichier.is_file() and fichier.suffix in (".json", ".ini", ".txt", ".md"):
+            assert CLE not in fichier.read_text(encoding="utf-8", errors="ignore"), fichier
+    assert CLE not in client.get("/api/reglages").text and CLE not in client.get("/api/etat").text
+    assert CLE not in client.get("/api/reglages/ini").text

@@ -643,6 +643,8 @@
       await attendre(900);
       if (!/^https?:\/\/.+/.test(url || ""))
         throw new ApiError(400, "ADRESSE_INVALIDE", "Indiquez une adresse comme http://192.168.1.50 ou http://octopi.local", "url");
+      if (/cle/.test(url))   // pour tester la clé refusée : mettez « cle » dans l'adresse
+        throw new ApiError(502, "CLE_API_REFUSEE", "La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint.", "cle_api");
       if (/erreur|0\.0\.0\.0/.test(url))   // pour tester l'état d'erreur : mettez « erreur » dans l'adresse
         throw new ApiError(502, "IMPRIMANTE_INACCESSIBLE", `Imprimante inaccessible sur ${url}. Vérifiez qu’elle est allumée et sur le même réseau.`, "url");
       return { statut: "en_ligne", type: type || "octoprint", version: "1.10.2", message: "Connexion réussie. L’imprimante répond sur le réseau local." };
@@ -652,10 +654,19 @@
       await attendre(1200);
       getChapitre(chapitre);
       if (!fichiers || !fichiers.length) throw new ApiError(400, "AUCUN_FICHIER", "Choisissez au moins une plaquette à envoyer.", "fichiers");
+      if (!/^https?:\/\/.+/.test(url || ""))
+        throw new ApiError(400, "ADRESSE_INVALIDE", "Indiquez une adresse comme http://192.168.1.50 ou http://octopi.local", "url");
+      if (/cle/.test(url))
+        throw new ApiError(502, "CLE_API_REFUSEE", "La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint.", "cle_api");
+      if (/occupee/.test(url))   // pour tester « déjà en train d'imprimer » : mettez « occupee » dans l'adresse
+        throw new ApiError(409, "IMPRIMANTE_OCCUPEE", "L’imprimante est déjà en train d’imprimer.", null);
+      if (/erreur|0\.0\.0\.0/.test(url))
+        throw new ApiError(502, "IMPRIMANTE_INACCESSIBLE", `Imprimante inaccessible sur ${url}. Vérifiez qu’elle est allumée et sur le même réseau.`, "url");
       return {
         statut: "envoye",
         envois: fichiers.map((nom) => ({ fichier: nom, gcode: nom.replace(/\.stl$/, ".gcode"), etat: "envoye" })),
-        message: `${fichiers.length} fichier(s) envoyé(s) sur ${url}` + (demarrer ? ", impression démarrée." : " (file d’attente)."),
+        message: `${fichiers.length} fichier(s) envoyé(s) sur ${url}` +
+          (demarrer ? (fichiers.length > 1 ? ", impression de la première plaquette démarrée." : ", impression démarrée.") : " (file d’attente)."),
       };
     },
   };

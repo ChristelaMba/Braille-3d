@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +20,9 @@ from dataclasses import fields, replace
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
+import httpx
 from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -1434,6 +1437,201 @@ def appliquer_calibrage(corps: dict | None = Body(None)):
     cfg = replace(cfg, diametre_point=diametre, hauteur_point=hauteur)
     enregistrer_reglages(cfg, finitions, application)
     return reglages_json(cfg, finitions, application)
+
+
+# ======================================================================
+# 4.25 et 4.26  Imprimante du réseau (OctoPrint, Moonraker/Klipper)
+# ======================================================================
+TYPES_IMPRIMANTE = {"octoprint": "OctoPrint", "moonraker": "Moonraker"}
+MSG_ADRESSE = "Indiquez une adresse comme http://192.168.1.50 ou http://octopi.local"
+MSG_CLE_REFUSEE = "La clé API est refusée par l’imprimante. Vérifiez-la dans les réglages d’OctoPrint."
+MSG_TRANCHEUR = ("PrusaSlicer n’est pas installé sur cet ordinateur. "
+                 "Téléchargez les STL et ouvrez-les dans votre trancheur.")
+MSG_OCCUPEE = "L’imprimante est déjà en train d’imprimer."
+MSG_AUCUN_FICHIER = "Choisissez au moins une plaquette à envoyer."
+DELAI_TEST = httpx.Timeout(6.0)                             # connexion, réponse : 6 s au plus
+DELAI_ENVOI = httpx.Timeout(60.0, connect=6.0)             # un G-code de quelques Mo sur le réseau local
+DELAI_DECOUPE = 600                                        # secondes, pour une plaque
+HAUTEUR_COUCHE = "0.12"
+CLE_API_MAX = 200
+
+
+def creer_client_http() -> httpx.Client:
+    """Le seul endroit où le serveur ouvre une connexion vers l'imprimante (les tests le remplacent)."""
+    return httpx.Client(timeout=DELAI_TEST, follow_redirects=False)
+
+
+def trouver_trancheur():
+    """Chemin de PrusaSlicer en ligne de commande (PATH, ou variable PRUSA_SLICER), sinon None."""
+    return (os.environ.get("PRUSA_SLICER")
+            or shutil.which("prusa-slicer") or shutil.which("prusa-slicer-console"))
+
+
+def decouper_gcode(trancheur, stl: Path, gcode: Path):
+    """Commande de la § 4.26 : prusa-slicer --export-gcode --layer-height 0.12. Lève OSError si le
+    programme est introuvable, CalledProcessError ou TimeoutExpired s'il échoue."""
+    subprocess.run([trancheur, "--export-gcode", "--layer-height", HAUTEUR_COUCHE, "-o", str(gcode), str(stl)],
+                   check=True, capture_output=True, timeout=DELAI_DECOUPE)
+
+
+def adresse_imprimante(brut) -> str:
+    """http://192.168.1.50/ -> http://192.168.1.50 (ADRESSE_INVALIDE si ce n'est pas une adresse web)."""
+    invalide = lambda: erreur(400, "ADRESSE_INVALIDE", MSG_ADRESSE, "url")
+    if not isinstance(brut, str) or not brut.strip() or len(brut.strip()) > 200:
+        invalide()
+    adresse = brut.strip()
+    try:
+        p = urlsplit(adresse)
+        port = p.port                                       # lève ValueError si le port est faux
+    except ValueError:
+        invalide()
+    if (p.scheme not in ("http", "https") or not p.hostname or p.username is not None
+            or p.password is not None or p.query or p.fragment or re.search(r"\s", adresse)):
+        invalide()
+    return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}"
+
+
+def lire_imprimante(corps):
+    """(type, adresse, clé API) d'une requête. La clé API ne sort jamais de cette fonction vers une réponse."""
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez la requête au format JSON (un objet).")
+    type_ = corps.get("type") or "octoprint"
+    if type_ not in TYPES_IMPRIMANTE:
+        erreur(400, "REGLAGE_INVALIDE", "Choisissez OctoPrint ou Moonraker.", "type")
+    adresse = adresse_imprimante(corps.get("url"))
+    cle = corps.get("cle_api")
+    cle = "" if cle is None else cle
+    if not isinstance(cle, str) or len(cle.strip()) > CLE_API_MAX or not cle.strip().isprintable():
+        erreur(400, "REGLAGE_INVALIDE", "La clé API n’est pas valide.", "cle_api")
+    return type_, adresse, cle.strip()
+
+
+def imprimante_inaccessible(adresse, deja=0):
+    suite = f" {deja} fichier(s) avaient déjà été envoyés." if deja else ""
+    erreur(502, "IMPRIMANTE_INACCESSIBLE",
+           f"Imprimante inaccessible sur {adresse}. Vérifiez qu’elle est allumée et sur le même réseau.{suite}", "url")
+
+
+def appeler_imprimante(requete, adresse, deja=0):
+    """Exécute un appel HTTP vers l'imprimante et traduit les échecs en erreurs du contrat.
+    Journal : seulement le type d'incident, jamais l'adresse complète, l'en-tête ni la réponse."""
+    try:
+        reponse = requete()
+    except httpx.TimeoutException:
+        journal.warning("Imprimante : délai dépassé")
+        imprimante_inaccessible(adresse, deja)
+    except (httpx.HTTPError, ValueError) as e:
+        journal.warning("Imprimante : %s", type(e).__name__)
+        imprimante_inaccessible(adresse, deja)
+    if reponse.status_code in (401, 403):
+        erreur(502, "CLE_API_REFUSEE", MSG_CLE_REFUSEE, "cle_api")
+    if reponse.status_code == 409:                           # OctoPrint : imprimante occupée ou fichier verrouillé
+        suite = f" {deja} fichier(s) avaient déjà été envoyés." if deja else ""
+        erreur(409, "IMPRIMANTE_OCCUPEE", MSG_OCCUPEE + suite)
+    if not 200 <= reponse.status_code < 300:
+        journal.warning("Imprimante : réponse %s", reponse.status_code)
+        imprimante_inaccessible(adresse, deja)
+    return reponse
+
+
+def entetes_imprimante(cle):
+    return {"X-Api-Key": cle} if cle else {}
+
+
+def version_imprimante(type_, reponse):
+    """Numéro de version annoncé par l'imprimante ; None si la réponse n'est pas celle d'une imprimante."""
+    try:
+        data = reponse.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if type_ == "octoprint":
+        v = data.get("server") or data.get("text")
+    else:
+        resultat = data.get("result")
+        v = resultat.get("moonraker_version") if isinstance(resultat, dict) else None
+    return str(v)[:50] if v else None
+
+
+@app.post("/api/imprimante/test")
+def tester_imprimante(corps: dict | None = Body(None)):
+    type_, adresse, cle = lire_imprimante(corps)
+    chemin = "/api/version" if type_ == "octoprint" else "/server/info"
+    with creer_client_http() as http:
+        reponse = appeler_imprimante(
+            lambda: http.get(adresse + chemin, headers=entetes_imprimante(cle), timeout=DELAI_TEST), adresse)
+    version = version_imprimante(type_, reponse)
+    if version is None:                                      # un autre site web a répondu
+        imprimante_inaccessible(adresse)
+    return {"statut": "en_ligne", "type": type_, "version": version,
+            "message": "Connexion réussie. L’imprimante répond sur le réseau local."}
+
+
+def lire_fichiers_a_envoyer(corps, dossier: Path) -> list:
+    brut = corps.get("fichiers")
+    if brut is None or brut == []:
+        erreur(400, "AUCUN_FICHIER", MSG_AUCUN_FICHIER, "fichiers")
+    if not isinstance(brut, list) or not all(isinstance(x, str) for x in brut):
+        erreur(400, "REGLAGE_INVALIDE", "« fichiers » doit être une liste de noms de fichiers.", "fichiers")
+    noms = list(dict.fromkeys(brut))                         # sans doublon, dans l'ordre demandé
+    for nom in noms:
+        chemin = dossier / nom if NOM_SIMPLE.fullmatch(nom) else None
+        if (chemin is None or chemin.suffix.lower() != ".stl" or not chemin.is_file()
+                or chemin.resolve().parent != dossier.resolve()):
+            erreur(404, "FICHIER_INTROUVABLE", f"Le fichier « {nom[:80]} » n’existe pas dans ce chapitre.", "fichiers")
+    return noms
+
+
+@app.post("/api/imprimante/envoyer")
+def envoyer_imprimante(corps: dict | None = Body(None)):
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez la requête au format JSON (un objet).")
+    numero = str(corps.get("chapitre", "")).strip()
+    fiche_generee(numero)                                    # 404 CHAPITRE_INTROUVABLE
+    dossier = dossier_genere(numero)
+    noms = lire_fichiers_a_envoyer(corps, dossier)           # 400 AUCUN_FICHIER, 404 FICHIER_INTROUVABLE
+    type_, adresse, cle = lire_imprimante(corps)             # 400 ADRESSE_INVALIDE
+    demarrer = corps.get("demarrer", True)
+    if not isinstance(demarrer, bool):
+        erreur(400, "REGLAGE_INVALIDE", "« demarrer » doit valoir true ou false.", "demarrer")
+    trancheur = trouver_trancheur()
+    if not trancheur:
+        erreur(500, "TRANCHEUR_ABSENT", MSG_TRANCHEUR)
+
+    envois = []
+    with tempfile.TemporaryDirectory(prefix="gcode_") as tmp, creer_client_http() as http:
+        for i, nom in enumerate(noms):
+            gcode = Path(tmp) / (Path(nom).stem + ".gcode")
+            try:
+                decouper_gcode(trancheur, dossier / nom, gcode)
+                if not gcode.is_file() or gcode.stat().st_size == 0:
+                    raise OSError("G-code vide")
+            except FileNotFoundError:
+                erreur(500, "TRANCHEUR_ABSENT", MSG_TRANCHEUR)
+            except (OSError, subprocess.SubprocessError) as e:
+                journal.warning("Découpe de %s : %s", nom, type(e).__name__)
+                erreur(500, "DECOUPE_ECHOUEE", f"La découpe de « {nom} » en G-code a échoué. "
+                       "Vérifiez PrusaSlicer, ou téléchargez le STL et ouvrez-le dans votre trancheur.", "fichiers")
+            lancer_maintenant = demarrer and i == 0          # une seule impression à la fois sur la machine
+            with open(gcode, "rb") as f:
+                contenu = f.read()
+            if type_ == "octoprint":
+                url, data = adresse + "/api/files/local", {
+                    "select": "true" if lancer_maintenant else "false",
+                    "print": "true" if lancer_maintenant else "false"}
+            else:
+                url, data = adresse + "/server/files/upload", {"print": "true" if lancer_maintenant else "false"}
+            appeler_imprimante(
+                lambda: http.post(url, headers=entetes_imprimante(cle), data=data, timeout=DELAI_ENVOI,
+                                  files={"file": (gcode.name, contenu, "application/octet-stream")}),
+                adresse, deja=len(envois))
+            envois.append({"fichier": nom, "gcode": gcode.name, "etat": "envoye"})
+
+    suite = (", impression démarrée." if len(noms) == 1 else ", impression de la première plaquette démarrée."
+             ) if demarrer else " (file d’attente)."
+    return {"statut": "envoye", "envois": envois,
+            "message": f"{len(envois)} fichier(s) envoyé(s) sur {adresse}{suite}"}
 
 
 # En dernier : "/" sert frontend/index.html, et le reste du dossier (css, js, pages).
