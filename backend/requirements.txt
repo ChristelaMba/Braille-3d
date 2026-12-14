@@ -6,7 +6,8 @@ mapbox_earcut
 # serveur
 fastapi
 uvicorn
-httpx   # client de test FastAPI
+python-multipart   # reception des fichiers (formulaires multipart)
+httpx  # client de test FastAPI
 # lecture des cours
 pypdf          # .pdf
 python-docx    # .docx
