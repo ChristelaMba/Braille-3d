@@ -69,7 +69,7 @@ try {
 }
 ```
 
-Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
+Codes HTTP utilisés : `400` saisie invalide, `404` introuvable, `409` action impossible pour l’instant (génération déjà en cours), `415` format de fichier refusé, `422` contenu ou réglages impossibles, `500` erreur du serveur, `502` imprimante injoignable.
 
 ---
 
@@ -531,7 +531,11 @@ La génération des STL prend du temps (plusieurs secondes par plaque) : elle to
 { "tache_id": "a1b2c3", "plaques_a_generer": 3, "dossier": "plaques_CH1" }
 ```
 
-**Erreurs** : comme `/api/simulation`, plus `500 DOSSIER_INACCESSIBLE` (« Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier. »).
+Cases absentes de `options` : `apercu_svg`, `zip` = `true` ; `transcription` = la valeur des réglages. `couverture` est acceptée mais le moteur ne la gère pas encore (sans effet).
+
+**Une seule génération à la fois.** Si une génération est déjà `en_cours`, le serveur répond `409 GENERATION_EN_COURS` (« Une génération est déjà en cours. Attendez la fin ou annulez-la. »). Le front doit désactiver « Lancer » pendant E8-p.
+
+**Erreurs** : comme `/api/simulation`, plus `500 DOSSIER_INACCESSIBLE` (« Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier. ») et `409 GENERATION_EN_COURS`. Ces erreurs sont renvoyées tout de suite, avant qu'une tâche existe.
 
 ### 4.13 `GET /api/generer/{tache_id}` — avancement (E8-p, E8, E8-x)
 
@@ -582,7 +586,9 @@ E8 affiche les `stl` dans la liste principale et le reste sous « ▸ Autres fic
 
 **Après annulation** : `etat: "annule"`.
 
-`etat` ∈ `en_cours`, `termine`, `erreur`, `annule`. **Erreur HTTP** : `404 TACHE_INTROUVABLE`.
+`etat` ∈ `en_cours`, `termine`, `erreur`, `annule`. **Erreur HTTP** : `404 TACHE_INTROUVABLE` (« Génération introuvable. »).
+
+Précisions : `plaque_courante` est la **position** dans la sélection (1 = première plaque à générer), pas le numéro de la plaque. `progression` reste ≤ 99 tant que l'état est `en_cours` (fiche et archive pas encore écrites) et vaut 100 à `termine`. `fichiers` est vide tant que l'état n'est pas `termine`. Les tâches ne survivent pas à un redémarrage du serveur.
 
 ### 4.14 `POST /api/generer/{tache_id}/annuler`
 
@@ -592,7 +598,9 @@ E8 affiche les `stl` dans la liste principale et le reste sous « ▸ Autres fic
 { "tache_id": "a1b2c3", "etat": "annule", "message": "Génération annulée. Aucun fichier partiel n’a été conservé." }
 ```
 
-Le serveur arrête après la plaque en cours et supprime les fichiers déjà écrits.
+Le serveur arrête après la plaque en cours et supprime les fichiers déjà écrits ; **il ne répond qu'une fois le dossier nettoyé** (cela peut prendre le temps d'une plaque). Une génération précédente du même chapitre n'est pas touchée.
+
+Si la tâche n'est plus `en_cours`, rien n'est annulé : réponse 200 avec son `etat` réel (`termine`, `erreur` ou `annule`) et un `message` qui le dit (par ex. « La génération est déjà terminée : rien n’a été annulé. »). **Erreur** : `404 TACHE_INTROUVABLE`.
 
 ### 4.15 `GET /api/chapitres` — liste des chapitres (E1, E2, E2-v)
 
@@ -686,13 +694,17 @@ Ouvre le dossier `plaques_CHn` dans l'explorateur Windows (`os.startfile`). Ça 
 
 Téléchargement de `CHn_plaques.zip` (STL, SVG, TXT, fiche, récapitulatif). Si le zip n'existe pas encore, le serveur le crée à la volée.
 
+**Erreur** : `404 CHAPITRE_INTROUVABLE` si le chapitre n'existe pas **ou n'a pas encore été généré**.
+
 ### 4.21 `GET /api/chapitres/{n}/fiche` — fiche d'impression
 
 Renvoie la fiche d'impression (F12) en **page HTML imprimable** (`text/html`). Le front l'ouvre dans un nouvel onglet ; « Exporter la fiche (PDF) » = imprimer la page en PDF depuis le navigateur (`window.print()`). Pas besoin de bibliothèque PDF.
 
+**Erreurs** : `404 CHAPITRE_INTROUVABLE` (inconnu ou pas encore généré), `404 FICHIER_INTROUVABLE`.
+
 ### 4.22 `GET /api/fichiers/{n}/{nom}`
 
-Téléchargement d'un fichier du dossier `plaques_CHn` (STL, SVG, TXT, MD). Le serveur n'accepte qu'un nom simple (`os.path.basename`) pour qu'on ne puisse pas lire un autre dossier.
+Téléchargement d'un fichier du dossier `plaques_CHn` (STL, SVG, TXT, MD). Le serveur n'accepte qu'un nom simple (ni `/`, ni `\`, ni `:`, ni `..`) et seulement les extensions `.stl .svg .txt .md .zip`, pour qu'on ne puisse pas lire un autre dossier. Tout refus (chemin détourné, extension, fichier absent, chapitre pas généré) donne la même réponse `404 FICHIER_INTROUVABLE`. Le fichier est servi en pièce jointe (`Content-Disposition: attachment`).
 
 Pour la plaque de calibrage : `{n}` vaut `calibrage` (`/api/fichiers/calibrage/CALIBRAGE.stl`).
 
@@ -840,6 +852,7 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `FICHIER_INTROUVABLE` | 404 | téléchargements |
 | `TACHE_INTROUVABLE` | 404 | génération |
 | `DOSSIER_INACCESSIBLE` | 500 | génération |
+| `GENERATION_EN_COURS` | 409 | génération (une seule à la fois) |
 | `GENERATION_ECHOUEE` | dans `erreur` (pas en HTTP) | avancement de la génération |
 | `BANDE_INVALIDE` | 400 | calibrage |
 | `ADRESSE_INVALIDE` | 400 | imprimante |

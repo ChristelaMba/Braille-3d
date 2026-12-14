@@ -1095,3 +1095,595 @@ def test_apercu_sans_reglages_utilise_ceux_enregistres():
     client.put("/api/reglages", json={**PERSO_200, "largeur": 100, "hauteur": 100})
     d = apercu(reglages=None).json()
     assert d["mise_en_page"]["plaque"]["largeur"] == 100 and d["plaques_total"] > 3
+
+
+# ======================================================================
+# 4.12 à 4.14  Génération   et   4.20 à 4.22  Téléchargements
+# ======================================================================
+import io
+import struct
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+import main
+
+PETIT_COURS = "# Petit cours\n\nUn paragraphe."                 # une seule plaque
+MSG_ECHEC = ("Impossible de générer les plaquettes. Aucun fichier partiel n’a été conservé. "
+             "Vérifiez le dossier de sortie et les réglages.")
+MSG_ANNULE = "Génération annulée. Aucun fichier partiel n’a été conservé."
+CHAMPS_SUIVI = {"tache_id", "chapitre", "etat", "plaque_courante", "plaques_a_generer", "progression",
+                "plaques", "dossier", "fichiers", "erreur"}
+
+
+class Controle:
+    """Remplace la création du maillage 3D : chaque plaque s'arrête à l'export tant que le test
+    ne la laisse pas passer. Permet de regarder l'avancement ou d'annuler à un moment précis."""
+
+    def __init__(self):
+        self.arrivee = threading.Semaphore(0)       # +1 chaque fois qu'une plaque arrive à l'export
+        self.permis = threading.Semaphore(0)        # +1 = une plaque a le droit de finir
+        self.ouvert = threading.Event()             # tout passe (fin de test)
+
+    def attendre_plaque(self, delai=20):
+        assert self.arrivee.acquire(timeout=delai), "aucune plaque n'est arrivée à l'export"
+
+    def pas_de_plaque(self, delai=0.4):
+        return not self.arrivee.acquire(timeout=delai)
+
+    def laisser_passer(self, n=1):
+        for _ in range(n):
+            self.permis.release()
+
+    def tout_ouvrir(self):
+        self.ouvert.set()
+
+    def fermer(self):
+        self.ouvert.clear()
+
+
+@pytest.fixture
+def controle(monkeypatch):
+    import braille_plates as bp
+    ctrl = Controle()
+
+    class FauxMaillage:
+        def export(self, chemin):
+            ctrl.arrivee.release()
+            while not ctrl.ouvert.is_set() and not ctrl.permis.acquire(timeout=0.05):
+                pass
+            Path(chemin).write_bytes(b"solid faux\nendsolid faux\n")
+
+    monkeypatch.setattr(bp, "plate_mesh", lambda *a, **k: FauxMaillage())
+    yield ctrl
+    ctrl.tout_ouvrir()                              # débloque un éventuel thread resté en attente
+
+
+@pytest.fixture(autouse=True)
+def aucune_generation_ne_survit(donnees, monkeypatch):
+    yield
+    for t in list(main.TACHES.values()):
+        t.annulation.set()
+        if t.thread:
+            t.thread.join(timeout=30)
+    main.TACHES.clear()
+
+
+def lancer(chapitre="1", reglages=REG_270, selection="toutes", options=None, **extra):
+    corps = {"chapitre": chapitre, "selection": selection, **extra}
+    if reglages is not None:
+        corps["reglages"] = reglages
+    if options is not None:
+        corps["options"] = options
+    return client.post("/api/generer", json=corps)
+
+
+def suivi(tache_id):
+    return client.get(f"/api/generer/{tache_id}")
+
+
+def attendre_fin(tache_id, delai=60):
+    fin = time.time() + delai
+    while time.time() < fin:
+        d = suivi(tache_id).json()
+        if d["etat"] != "en_cours":
+            return d
+        time.sleep(0.02)
+    raise AssertionError("la génération ne se termine pas")
+
+
+def generer(**kw):
+    r = lancer(**kw)
+    assert r.status_code == 202, r.text
+    return attendre_fin(r.json()["tache_id"])
+
+
+def annuler_en_arriere_plan(tache_id):
+    """POST /annuler attend la fin du nettoyage : on le lance dans un thread pour pouvoir
+    débloquer la plaque en cours pendant ce temps."""
+    resultat = []
+    fil = threading.Thread(target=lambda: resultat.append(
+        TestClient(app).post(f"/api/generer/{tache_id}/annuler")))
+    fil.start()
+    fin = time.time() + 10
+    while not main.TACHES[tache_id].annulation.is_set() and time.time() < fin:
+        time.sleep(0.01)
+    return fil, resultat
+
+
+def noms(dossier):
+    return sorted(p.name for p in Path(dossier).iterdir())
+
+
+def chapitre_genere(texte=COURS_3_PLAQUES, chapitre="1", **kw):
+    creer_cours(texte, chapitre=chapitre)
+    d = generer(chapitre=chapitre, **kw)
+    assert d["etat"] == "termine", d
+    return d
+
+
+# ---------------------------------------------------------------- 4.12 + 4.13
+def test_generer_repond_202_puis_ne_laisse_que_le_dossier_final(faux_stl, donnees):
+    creer_cours()
+    r = lancer()
+    assert r.status_code == 202
+    assert set(r.json()) == {"tache_id", "plaques_a_generer", "dossier"}
+    assert r.json()["plaques_a_generer"] == 3 and r.json()["dossier"] == "plaques_CH1"
+    assert attendre_fin(r.json()["tache_id"])["etat"] == "termine"
+    assert noms(donnees) == ["atelier.json", "cours", "plaques_CH1"]    # aucun dossier de travail
+
+
+def test_generation_reelle_d_un_petit_cours_et_stl_valide(donnees):
+    """Vraie génération (moteur, trimesh, manifold) puis contrôle du STL produit."""
+    import trimesh
+    creer_cours(PETIT_COURS)
+    r = lancer()
+    assert r.status_code == 202
+    d = attendre_fin(r.json()["tache_id"])
+    assert d["etat"] == "termine" and d["progression"] == 100 and d["erreur"] is None
+    assert d["plaque_courante"] == 1 and d["plaques_a_generer"] == 1
+    assert [(p["numero"], p["etat"]) for p in d["plaques"]] == [(1, "termine")]
+    assert [(f["nom"], f["type"], f["plaque"]) for f in d["fichiers"]] == [
+        ("CH1_Plaque_1.stl", "stl", 1), ("CH1_Plaque_1.svg", "svg", 1), ("CH1_Plaque_1.txt", "txt", 1),
+        ("CH1_recapitulatif.txt", "recapitulatif", None), ("CH1_fiche_impression.md", "fiche", None),
+        ("CH1_plaques.zip", "zip", None)]
+    dossier = donnees / "plaques_CH1"
+    assert noms(dossier) == sorted(f["nom"] for f in d["fichiers"])
+    for f in d["fichiers"]:
+        assert f["taille_octets"] == (dossier / f["nom"]).stat().st_size > 0
+        assert f["url"] == ("/api/chapitres/1/zip" if f["type"] == "zip" else f"/api/fichiers/1/{f['nom']}")
+
+    # --- le STL téléchargé est un vrai maillage de plaque
+    stl = client.get("/api/fichiers/1/CH1_Plaque_1.stl").content
+    assert stl == (dossier / "CH1_Plaque_1.stl").read_bytes()
+    triangles = struct.unpack("<I", stl[80:84])[0]
+    assert triangles > 1000 and len(stl) == 84 + 50 * triangles          # STL binaire bien formé
+    maillage = trimesh.load(io.BytesIO(stl), file_type="stl")
+    assert maillage.is_watertight and maillage.is_winding_consistent     # fermé, faces cohérentes
+    assert maillage.volume > 0
+    assert [round(x, 2) for x in maillage.extents] == [170.0, 170.0, 3.8]   # 170 × 170, 3 mm + points de 0,8 mm
+    # le nombre de points annoncé est celui du dessin SVG
+    svg = client.get("/api/fichiers/1/CH1_Plaque_1.svg").text
+    assert svg.count("<circle ") == d["plaques"][0]["nb_points"] > 0
+    assert "ligne 2 : Un paragraphe." in client.get("/api/fichiers/1/CH1_Plaque_1.txt").text
+    assert "RECAPITULATIF" in client.get("/api/fichiers/1/CH1_recapitulatif.txt").text
+
+
+def test_avancement_en_direct_plaque_par_plaque(controle):
+    creer_cours()
+    tid = lancer().json()["tache_id"]
+    controle.attendre_plaque()                      # la plaque 1 est en cours de création
+    d = suivi(tid).json()
+    assert set(d) == CHAMPS_SUIVI
+    assert (d["etat"], d["plaque_courante"], d["plaques_a_generer"], d["progression"]) == ("en_cours", 1, 3, 0)
+    assert [(p["numero"], p["fichier"], p["etat"], p["nb_points"]) for p in d["plaques"]] == [
+        (1, "CH1_Plaque_1.stl", "en_cours", None), (2, "CH1_Plaque_2.stl", "en_attente", None),
+        (3, "CH1_Plaque_3.stl", "en_attente", None)]
+    assert (d["dossier"], d["fichiers"], d["erreur"], d["chapitre"], d["tache_id"]) == \
+        ("plaques_CH1", [], None, "1", tid)
+
+    controle.laisser_passer()                       # la plaque 1 se termine, la 2 démarre
+    controle.attendre_plaque()
+    d = suivi(tid).json()
+    assert (d["etat"], d["plaque_courante"], d["progression"]) == ("en_cours", 2, 33)
+    assert [p["etat"] for p in d["plaques"]] == ["termine", "en_cours", "en_attente"]
+    assert d["plaques"][0]["nb_points"] > 0 and d["plaques"][1]["nb_points"] is None
+
+    controle.laisser_passer(2)
+    d = attendre_fin(tid)
+    assert (d["etat"], d["progression"], d["plaque_courante"]) == ("termine", 100, 3)
+    assert [p["etat"] for p in d["plaques"]] == ["termine"] * 3 and all(p["nb_points"] for p in d["plaques"])
+    assert len(d["fichiers"]) == 12                  # 3 × (stl, svg, txt) + récapitulatif, fiche, zip
+
+
+def test_la_progression_n_atteint_100_qu_a_la_fin():
+    t = main.Tache("1", [1, 2], 2, Path("."))
+    t.faites = {1: 10, 2: 20}                       # toutes les plaques sont écrites, fiche et zip pas encore
+    assert t.instantane()["progression"] == 99 and t.instantane()["etat"] == "en_cours"
+    t.finir("termine")
+    assert t.instantane()["progression"] == 100
+
+
+def test_generation_d_une_selection_de_plaques(faux_stl, donnees):
+    creer_cours()
+    d = generer(chapitre="1", selection="2-3")
+    assert [(p["numero"], p["etat"]) for p in d["plaques"]] == [(2, "termine"), (3, "termine")]
+    assert d["plaques_a_generer"] == 2 and d["plaque_courante"] == 2
+    assert noms(donnees / "plaques_CH1") == [
+        "CH1_Plaque_2.stl", "CH1_Plaque_2.svg", "CH1_Plaque_2.txt", "CH1_Plaque_3.stl",
+        "CH1_Plaque_3.svg", "CH1_Plaque_3.txt", "CH1_fiche_impression.md", "CH1_plaques.zip",
+        "CH1_recapitulatif.txt"]
+    assert "CH 1 - PLAQUE 2 / 3" in (donnees / "plaques_CH1" / "CH1_Plaque_2.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("options, absents, presents", [
+    (None, [], ["svg", "txt", "zip"]),                                   # par défaut : tout
+    ({"apercu_svg": False}, ["svg"], ["txt", "zip"]),
+    ({"transcription": False}, ["txt"], ["svg", "zip"]),
+    ({"zip": False}, ["zip"], ["svg", "txt"]),
+    ({"apercu_svg": False, "transcription": False, "zip": False, "couverture": True}, ["svg", "txt", "zip"], []),
+])
+def test_options_de_generation(options, absents, presents, faux_stl, donnees):
+    d = chapitre_genere("# Petit\n\nUn paragraphe.", options=options)
+    types = {f["type"] for f in d["fichiers"]}
+    assert types >= {"stl", "recapitulatif", "fiche"}
+    assert not types & set(absents) and types >= set(presents)
+    plaques = {Path(n).suffix[1:] for n in noms(donnees / "plaques_CH1") if "_Plaque_" in n or n.endswith(".zip")}
+    assert not plaques & set(absents)             # (le récapitulatif .txt reste, il n'est pas une transcription)
+
+
+def test_la_transcription_suit_les_reglages_quand_l_option_est_absente(faux_stl):
+    d = chapitre_genere("# Petit\n\nUn paragraphe.", reglages={**REG_270, "transcription": False})
+    assert "txt" not in {f["type"] for f in d["fichiers"] if f["plaque"]}
+    d = generer(reglages={**REG_270, "transcription": False}, options={"transcription": True})
+    assert "txt" in {f["type"] for f in d["fichiers"]}
+
+
+def test_generation_met_a_jour_le_chapitre_et_l_etat(faux_stl, donnees):
+    creer_cours()
+    assert client.get("/api/etat").json()["dernier_dossier"] is None
+    generer(chapitre="1", reglages={**REG_270, "application": {"nom_imprimante": "Atelier"}})
+    chap = atelier(donnees)["chapitres"]["1"]
+    assert (chap["statut"], chap["nb_plaques"], chap["plaques_generees"], chap["dossier"]) == \
+        ("genere", 3, [1, 2, 3], "plaques_CH1")
+    assert chap["dossier_chemin"] == str(donnees / "plaques_CH1")
+    assert chap["reglages"]["minutes_par_plaque"] == 270
+    assert chap["reglages"]["application"]["nom_imprimante"] == "Atelier"
+    assert client.get("/api/etat").json()["dernier_dossier"] == "plaques_CH1"
+    creer_cours("# Autre\n\nUn texte.", chapitre="2")
+    generer(chapitre="2")
+    assert client.get("/api/etat").json()["dernier_dossier"] == "plaques_CH2"
+
+
+def test_la_fiche_d_impression_porte_le_nom_du_fichier_d_origine(faux_stl, donnees):
+    importer("cours_sciences.txt", PETIT_COURS.encode("utf-8"))
+    generer()
+    fiche = (donnees / "plaques_CH1" / "CH1_fiche_impression.md").read_text(encoding="utf-8")
+    assert "- Cours : cours_sciences.txt" in fiche
+
+
+def test_regenerer_remplace_le_dossier_precedent(faux_stl, donnees):
+    chapitre_genere()
+    assert "CH1_Plaque_1.stl" in noms(donnees / "plaques_CH1")
+    assert generer(chapitre="1", selection="2")["etat"] == "termine"
+    assert noms(donnees / "plaques_CH1") == [
+        "CH1_Plaque_2.stl", "CH1_Plaque_2.svg", "CH1_Plaque_2.txt", "CH1_fiche_impression.md",
+        "CH1_plaques.zip", "CH1_recapitulatif.txt"]
+    assert atelier(donnees)["chapitres"]["1"]["plaques_generees"] == [2]
+
+
+def test_les_restes_d_une_generation_interrompue_sont_supprimes(faux_stl, donnees):
+    creer_cours()
+    reste = donnees / ".gen_abandonne_CH1"
+    reste.mkdir()
+    (reste / "CH1_Plaque_1.stl").write_bytes(b"x")
+    generer(chapitre="1")
+    assert noms(donnees) == ["atelier.json", "cours", "plaques_CH1"]
+
+
+def test_dossier_de_sortie_choisi_dans_les_reglages(faux_stl, tmp_path, donnees):
+    creer_cours(PETIT_COURS)
+    sortie = tmp_path / "ailleurs" / "plaques"
+    d = generer(reglages={**REG_270, "application": {"dossier_sortie": str(sortie)}})
+    assert d["etat"] == "termine" and d["dossier"] == "plaques_CH1"
+    assert (sortie / "plaques_CH1" / "CH1_Plaque_1.stl").is_file()
+    assert not (donnees / "plaques_CH1").exists()
+    assert client.get("/api/fichiers/1/CH1_Plaque_1.stl").status_code == 200       # retrouvé malgré tout
+    generer(reglages={**REG_270, "application": {"dossier_sortie": "relatif"}})
+    assert (donnees / "relatif" / "plaques_CH1" / "CH1_Plaque_1.stl").is_file()     # relatif : dans les données
+
+
+# ---------------------------------------------------------------- une seule génération à la fois
+def test_une_seule_generation_a_la_fois(controle):
+    creer_cours()
+    creer_cours("# Autre\n\nUn texte.", chapitre="2")
+    premiere = lancer().json()["tache_id"]
+    controle.attendre_plaque()
+    for tentative in (lancer(), lancer(chapitre="2")):
+        verifier_erreur(tentative, 409, "GENERATION_EN_COURS", None,
+                        "Une génération est déjà en cours. Attendez la fin ou annulez-la.")
+    assert suivi(premiere).json()["etat"] == "en_cours"            # la première n'est pas touchée
+    assert len(main.TACHES) == 1
+    fil, reponse = annuler_en_arriere_plan(premiere)
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+    assert reponse[0].json()["etat"] == "annule"
+    controle.fermer()
+    controle.laisser_passer(10)
+    assert lancer(chapitre="2").status_code == 202                  # de nouveau possible
+
+
+# ---------------------------------------------------------------- 4.14 annulation
+def test_annulation_apres_la_plaque_en_cours_et_dossier_propre(controle, donnees):
+    creer_cours()
+    tid = lancer().json()["tache_id"]
+    controle.attendre_plaque()
+    controle.laisser_passer()                                       # plaque 1 écrite
+    controle.attendre_plaque()                                      # plaque 2 en cours
+    fil, reponse = annuler_en_arriere_plan(tid)
+    assert any(p.name.startswith(".gen_") for p in donnees.iterdir())   # des fichiers existent déjà
+    controle.laisser_passer()                                       # la plaque 2 se termine, puis on s'arrête
+    fil.join(timeout=30)
+    assert reponse[0].status_code == 200
+    assert reponse[0].json() == {"tache_id": tid, "etat": "annule", "message": MSG_ANNULE}
+    assert controle.pas_de_plaque()                                 # la plaque 3 n'a jamais démarré
+    d = suivi(tid).json()
+    assert (d["etat"], d["fichiers"], d["erreur"]) == ("annule", [], None)
+    assert noms(donnees) == ["atelier.json", "cours"]               # rien : ni plaques_CH1 ni dossier de travail
+    assert atelier(donnees)["chapitres"]["1"]["statut"] == "importe"
+    assert client.get("/api/etat").json()["dernier_dossier"] is None
+
+
+def test_annulation_avant_la_fin_de_la_premiere_plaque(controle, donnees):
+    creer_cours()
+    tid = lancer().json()["tache_id"]
+    controle.attendre_plaque()
+    fil, reponse = annuler_en_arriere_plan(tid)
+    controle.laisser_passer()
+    fil.join(timeout=30)
+    assert reponse[0].json()["etat"] == "annule"
+    assert noms(donnees) == ["atelier.json", "cours"]
+
+
+def test_annulation_ne_touche_pas_a_la_generation_precedente(controle, donnees):
+    controle.tout_ouvrir()
+    chapitre_genere()
+    dossier = donnees / "plaques_CH1"
+    avant = {n: (dossier / n).read_bytes() for n in noms(dossier)}
+    controle.fermer()
+    tid = lancer().json()["tache_id"]                               # on régénère…
+    controle.attendre_plaque()
+    fil, reponse = annuler_en_arriere_plan(tid)                     # …puis on annule
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+    assert reponse[0].json()["etat"] == "annule"
+    assert {n: (dossier / n).read_bytes() for n in noms(dossier)} == avant
+    assert noms(donnees) == ["atelier.json", "cours", "plaques_CH1"]
+    assert client.get("/api/fichiers/1/CH1_Plaque_1.stl").status_code == 200
+
+
+def test_annuler_une_generation_terminee_puis_deux_fois_une_annulee(controle, donnees):
+    creer_cours(PETIT_COURS)
+    controle.tout_ouvrir()
+    tid = lancer().json()["tache_id"]
+    assert attendre_fin(tid)["etat"] == "termine"
+    r = client.post(f"/api/generer/{tid}/annuler")
+    assert r.status_code == 200
+    assert r.json() == {"tache_id": tid, "etat": "termine",
+                        "message": "La génération est déjà terminée : rien n’a été annulé."}
+    assert (donnees / "plaques_CH1" / "CH1_Plaque_1.stl").is_file()   # les fichiers restent
+
+    controle.fermer()
+    tid2 = lancer().json()["tache_id"]
+    controle.attendre_plaque()
+    fil, _ = annuler_en_arriere_plan(tid2)
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+    deuxieme = client.post(f"/api/generer/{tid2}/annuler")
+    assert deuxieme.json() == {"tache_id": tid2, "etat": "annule", "message": MSG_ANNULE}
+
+
+def test_tache_introuvable():
+    verifier_erreur(client.get("/api/generer/inconnue"), 404, "TACHE_INTROUVABLE", None, "Génération introuvable.")
+    verifier_erreur(client.post("/api/generer/inconnue/annuler"), 404, "TACHE_INTROUVABLE", None)
+
+
+# ---------------------------------------------------------------- échec (E8-x)
+def test_echec_de_generation(monkeypatch, donnees):
+    import braille_plates as bp
+    creer_cours()
+
+    def casse(*a, **k):
+        raise RuntimeError("disque plein")
+    monkeypatch.setattr(bp, "plate_mesh", casse)
+    d = generer(chapitre="1")
+    assert d["etat"] == "erreur" and d["fichiers"] == []
+    assert d["erreur"] == {"code": "GENERATION_ECHOUEE", "champ": None, "message": MSG_ECHEC}
+    assert noms(donnees) == ["atelier.json", "cours"]              # aucun fichier partiel
+    assert atelier(donnees)["chapitres"]["1"]["statut"] == "importe"
+    assert client.get("/api/etat").json()["dernier_dossier"] is None
+    r = client.post(f"/api/generer/{d['tache_id']}/annuler").json()
+    assert r["etat"] == "erreur" and "aucun fichier partiel" in r["message"]
+
+
+def test_apres_un_echec_une_nouvelle_generation_est_possible(monkeypatch, faux_stl):
+    import braille_plates as bp
+    creer_cours(PETIT_COURS)
+    fonctionne = bp.plate_mesh
+    monkeypatch.setattr(bp, "plate_mesh", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boum")))
+    assert generer()["etat"] == "erreur"
+    monkeypatch.setattr(bp, "plate_mesh", fonctionne)
+    assert generer()["etat"] == "termine"
+
+
+# ---------------------------------------------------------------- erreurs au lancement
+def test_generer_erreurs_comme_la_simulation(donnees):
+    verifier_erreur(lancer(chapitre="9"), 404, "CHAPITRE_INTROUVABLE", "chapitre",
+                    "Chapitre 9 introuvable. Importez d’abord le cours.")
+    creer_cours()
+    verifier_erreur(lancer(selection="2, 5, 7"), 400, "SELECTION_HORS_LIMITES", "selection",
+                    "Le chapitre ne compte que 3 plaquettes. Saisissez des numéros entre 1 et 3.")
+    verifier_erreur(lancer(selection="abc"), 400, "SELECTION_INVALIDE", "selection", MESSAGE_SELECTION)
+    verifier_erreur(lancer(reglages={**PERSO_200, "largeur": 300, "hauteur": 300}),
+                    422, "PLAQUE_HORS_PLATEAU", "largeur")
+    verifier_erreur(lancer(reglages={**PERSO_200, "largeur": 30, "hauteur": 30}),
+                    422, "PLAQUE_TROP_PETITE", "largeur")
+    verifier_erreur(lancer(reglages={"imprimante": "perso"}), 400, "PLATEAU_MANQUANT", "plateau_x")
+    verifier_erreur(lancer(reglages={"imprimante": "x"}), 400, "IMPRIMANTE_INCONNUE", "imprimante")
+    verifier_erreur(lancer(reglages={"materiau": "BOIS"}), 400, "MATERIAU_INCONNU", "materiau")
+    verifier_erreur(lancer(options="oui"), 400, "REGLAGE_INVALIDE", "options")
+    verifier_erreur(lancer(options={"zip": "oui"}), 400, "REGLAGE_INVALIDE", "options")
+    verifier_erreur(client.post("/api/generer"), 400, "REGLAGE_INVALIDE", None)
+    assert main.TACHES == {} and noms(donnees) == ["atelier.json", "cours"]    # rien n'a démarré
+
+
+def test_generer_erreur_dossier_inaccessible(tmp_path):
+    creer_cours(PETIT_COURS)
+    un_fichier = tmp_path / "pas_un_dossier"
+    un_fichier.write_text("x")
+    r = lancer(reglages={**REG_270, "application": {"dossier_sortie": str(un_fichier / "sortie")}})
+    verifier_erreur(r, 500, "DOSSIER_INACCESSIBLE", None,
+                    "Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier.")
+    assert main.TACHES == {}
+
+
+# ---------------------------------------------------------------- 4.22 fichiers
+def test_telecharger_un_fichier(faux_stl, donnees):
+    chapitre_genere()
+    dossier = donnees / "plaques_CH1"
+    for nom, mime in [("CH1_Plaque_1.stl", "model/stl"), ("CH1_Plaque_1.svg", "image/svg+xml"),
+                      ("CH1_Plaque_1.txt", "text/plain"), ("CH1_recapitulatif.txt", "text/plain"),
+                      ("CH1_fiche_impression.md", "text/markdown"), ("CH1_plaques.zip", "application/zip")]:
+        r = client.get(f"/api/fichiers/1/{nom}")
+        assert r.status_code == 200, nom
+        assert r.content == (dossier / nom).read_bytes()
+        assert r.headers["content-type"].startswith(mime)
+        assert r.headers["content-disposition"] == f'attachment; filename="{nom}"'
+
+
+@pytest.mark.parametrize("nom", [
+    "..%2Fatelier.json", "..%2F..%2Fatelier.json", "%2e%2e%2fatelier.json", "%2e%2e%2f%2e%2e%2fatelier.json",
+    "..%5Catelier.json", "%2e%2e", "CH1_Plaque_1.stl%3Astream", "C%3A%5CWindows%5Cwin.ini",
+    "%2Fetc%2Fpasswd", "sous%2FCH1_Plaque_1.stl", ".gen_x", "CH1_Plaque_1.stl%20", "CH1_Plaque_1.stl%00.txt",
+])
+def test_fichiers_refuse_les_chemins_detournes(nom, faux_stl, donnees):
+    chapitre_genere()
+    r = client.get(f"/api/fichiers/1/{nom}")
+    verifier_erreur(r, 404, "FICHIER_INTROUVABLE", None, "Fichier introuvable.")
+    assert "chapitres" not in r.text                                  # jamais le contenu d'atelier.json
+
+
+@pytest.mark.parametrize("numero", ["..%2Fcours", "%2e%2e", "1%2F..%2Fcours", "inconnu", "calibrage"])
+def test_fichiers_refuse_un_numero_de_chapitre_detourne(numero, faux_stl, donnees):
+    chapitre_genere()
+    verifier_erreur(client.get(f"/api/fichiers/{numero}/1.txt"), 404, "FICHIER_INTROUVABLE", None)
+    verifier_erreur(client.get(f"/api/fichiers/{numero}/atelier.json"), 404, "FICHIER_INTROUVABLE", None)
+
+
+def test_fichiers_seulement_les_extensions_du_contrat(faux_stl, donnees):
+    chapitre_genere()
+    (donnees / "plaques_CH1" / "secret.json").write_text("{}")
+    (donnees / "plaques_CH1" / "outil.py").write_text("print(1)")
+    verifier_erreur(client.get("/api/fichiers/1/secret.json"), 404, "FICHIER_INTROUVABLE", None)
+    verifier_erreur(client.get("/api/fichiers/1/outil.py"), 404, "FICHIER_INTROUVABLE", None)
+    verifier_erreur(client.get("/api/fichiers/1/CH1_Plaque_9.stl"), 404, "FICHIER_INTROUVABLE", None)
+
+
+def test_fichiers_d_un_chapitre_jamais_genere():
+    creer_cours()
+    verifier_erreur(client.get("/api/fichiers/1/CH1_Plaque_1.stl"), 404, "FICHIER_INTROUVABLE", None)
+
+
+def test_fichiers_plaque_de_calibrage(donnees):
+    verifier_erreur(client.get("/api/fichiers/calibrage/CALIBRAGE.stl"), 404, "FICHIER_INTROUVABLE", None)
+    (donnees / "calibrage").mkdir()
+    (donnees / "calibrage" / "CALIBRAGE.stl").write_bytes(b"solid calibrage\nendsolid calibrage\n")
+    r = client.get("/api/fichiers/calibrage/CALIBRAGE.stl")
+    assert r.status_code == 200 and r.content.startswith(b"solid calibrage")
+    verifier_erreur(client.get("/api/fichiers/calibrage/..%2Fatelier.json"), 404, "FICHIER_INTROUVABLE", None)
+
+
+# ---------------------------------------------------------------- 4.20 zip
+def test_telecharger_le_zip_du_chapitre(faux_stl, donnees):
+    chapitre_genere()
+    r = client.get("/api/chapitres/1/zip")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    assert r.headers["content-disposition"] == 'attachment; filename="CH1_plaques.zip"'
+    assert r.content == (donnees / "plaques_CH1" / "CH1_plaques.zip").read_bytes()
+    contenu = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
+    assert "CH1_Plaque_1.stl" in contenu and "CH1_fiche_impression.md" in contenu
+    assert "CH1_recapitulatif.txt" in contenu and len(contenu) == 11
+
+
+def test_le_zip_est_cree_a_la_volee_s_il_n_existe_pas(faux_stl, donnees):
+    chapitre_genere(options={"zip": False})
+    assert not (donnees / "plaques_CH1" / "CH1_plaques.zip").exists()
+    r = client.get("/api/chapitres/1/zip")
+    assert r.status_code == 200
+    contenu = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
+    assert len(contenu) == 11 and "CH1_plaques.zip" not in contenu
+    assert (donnees / "plaques_CH1" / "CH1_plaques.zip").is_file()
+
+
+def test_zip_et_fiche_chapitre_introuvable_ou_jamais_genere():
+    message = "Chapitre 9 introuvable. Importez d’abord le cours."
+    verifier_erreur(client.get("/api/chapitres/9/zip"), 404, "CHAPITRE_INTROUVABLE", "chapitre", message)
+    verifier_erreur(client.get("/api/chapitres/9/fiche"), 404, "CHAPITRE_INTROUVABLE", "chapitre", message)
+    creer_cours()
+    verifier_erreur(client.get("/api/chapitres/1/zip"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    verifier_erreur(client.get("/api/chapitres/1/fiche"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+
+
+# ---------------------------------------------------------------- 4.21 fiche
+def test_fiche_d_impression_en_html(faux_stl):
+    chapitre_genere()
+    r = client.get("/api/chapitres/1/fiche")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    page = r.text
+    assert page.startswith("<!DOCTYPE html>") and '<html lang="fr">' in page
+    assert "<title>Fiche d&#x27;impression - CH 1 : Introduction aux sciences</title>" in page
+    assert "<h1>Fiche d&#x27;impression - CH 1 : Introduction aux sciences</h1>" in page
+    assert "<h2>Reglages</h2>" in page and "<h2>Plaques</h2>" in page
+    assert "<pre>=== RECAPITULATIF ===" in page
+    assert "<th>Imprimee ☐</th>" in page and "<th>Lue au toucher ☐</th>" in page
+    assert page.count("<td>☐</td>") == 6                               # 2 cases × 3 plaques
+    assert "<td>CH1_Plaque_1.stl</td>" in page and "<strong>Total (3 plaque(s))</strong>" in page
+    assert "window.print()" in page and "@media print" in page
+
+
+def test_fiche_protege_contre_le_html_injecte(faux_stl):
+    importer("cours.txt", PETIT_COURS.encode(), titre="<script>alert(1)</script> & <b>gras</b>")
+    generer()
+    page = client.get("/api/chapitres/1/fiche").text
+    assert "<script>alert(1)" not in page and "<b>gras</b>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;gras&lt;/b&gt;" in page
+
+
+def test_fiche_introuvable_dans_le_dossier(faux_stl, donnees):
+    chapitre_genere()
+    (donnees / "plaques_CH1" / "CH1_fiche_impression.md").unlink()
+    verifier_erreur(client.get("/api/chapitres/1/fiche"), 404, "FICHIER_INTROUVABLE", None)
+
+
+def test_conversion_markdown_de_la_fiche():
+    md = ("# Titre <un>\n\n- Cours : a.pdf\n- Chapitre : **1**\n\n## Section\n\n```\nligne <1>\n  ligne 2\n```\n\n"
+          "Un `code` et du texte & plus.\n\n| A | B [ ] |\n|---|---|\n| 1 | [ ] |\n| **Total** | 2 |\n\nFin.\n")
+    page = main.fiche_en_html(md)
+    assert "<h1>Titre &lt;un&gt;</h1>" in page and "<title>Titre &lt;un&gt;</title>" in page
+    assert "<ul><li>Cours : a.pdf</li><li>Chapitre : <strong>1</strong></li></ul>" in page
+    assert "<h2>Section</h2>" in page
+    assert "<pre>ligne &lt;1&gt;\n  ligne 2</pre>" in page
+    assert "<p>Un <code>code</code> et du texte &amp; plus.</p>" in page
+    assert "<thead><tr><th>A</th><th>B ☐</th></tr></thead>" in page
+    assert "<tr><td>1</td><td>☐</td></tr>" in page and "<tr><td><strong>Total</strong></td><td>2</td></tr>" in page
+    assert "---" not in page and "<p>Fin.</p>" in page
+    assert "<h1>" not in main.fiche_en_html("")                          # vide : pas d'erreur
+
+
+def test_liste_des_fichiers_dans_l_ordre_du_contrat(faux_stl):
+    d = chapitre_genere("# Petit\n\nUn paragraphe.")
+    assert [f["nom"] for f in d["fichiers"]] == [
+        "CH1_Plaque_1.stl", "CH1_Plaque_1.svg", "CH1_Plaque_1.txt", "CH1_recapitulatif.txt",
+        "CH1_fiche_impression.md", "CH1_plaques.zip"]
+    assert all(set(f) == {"nom", "type", "plaque", "taille_octets", "url"} for f in d["fichiers"])

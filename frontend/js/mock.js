@@ -514,6 +514,8 @@
 
     async generer(chapitre, reglages, selection, options) {
       await attendre();
+      if (Object.values(M.taches).some((t) => !t.annule && t.pas < t.nums.length))
+        throw new ApiError(409, "GENERATION_EN_COURS", "Une génération est déjà en cours. Attendez la fin ou annulez-la.", null);
       const ch = getChapitre(chapitre);
       const mep = verifOuErreur(reglages);
       const total = decouper(ch.blocs, mep.caracteres_par_ligne, mep.lignes_par_plaque).length;
@@ -554,6 +556,9 @@
       await attendre();
       const t = M.taches[tacheId];
       if (!t) throw new ApiError(404, "TACHE_INTROUVABLE", "Génération introuvable.", null);
+      if (t.annule) return { tache_id: tacheId, etat: "annule", message: "Génération annulée. Aucun fichier partiel n’a été conservé." };
+      if (t.pas >= t.nums.length)
+        return { tache_id: tacheId, etat: "termine", message: "La génération est déjà terminée : rien n’a été annulé." };
       t.annule = true;
       return { tache_id: tacheId, etat: "annule", message: "Génération annulée. Aucun fichier partiel n’a été conservé." };
     },

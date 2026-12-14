@@ -3,7 +3,9 @@
 Le contrat est docs/Contrat_API.md. Le moteur (braille_plates.py) n'est pas modifié :
 quand un nom ou un message diffère du contrat, c'est ce fichier qui traduit.
 """
+import html
 import json
+import logging
 import math
 import os
 import re
@@ -18,6 +20,7 @@ from datetime import date
 from pathlib import Path
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 import braille_plates as bp
@@ -577,13 +580,14 @@ def importer(fichier: UploadFile | None = File(None),
     finally:
         temporaire.unlink(missing_ok=True)
 
-    atelier = lire_atelier()
-    atelier["chapitres"][chapitre] = {
-        "chapitre": chapitre, "titre": titre, "fichier_source": nom,
-        "fichier_cours": f"cours/{chapitre}{ext}", "date": date.today().isoformat(),
-        "statut": "importe", "nb_plaques": 0,
-    }
-    ecrire_atelier(atelier)
+    with VERROU_ATELIER:                          # la génération écrit aussi atelier.json
+        atelier = lire_atelier()
+        atelier["chapitres"][chapitre] = {
+            "chapitre": chapitre, "titre": titre, "fichier_source": nom,
+            "fichier_cours": f"cours/{chapitre}{ext}", "date": date.today().isoformat(),
+            "statut": "importe", "nb_plaques": 0,
+        }
+        ecrire_atelier(atelier)
 
     avertissements = []
     if ignores:
@@ -637,9 +641,9 @@ def decouper_chapitre(corps):
     """
     numero, fiche, chemin = trouver_chapitre(corps)
     if corps.get("reglages") is None:             # pas de réglages envoyés : ceux enregistrés
-        cfg, _, _ = lire_reglages()
+        cfg, finitions, application = lire_reglages()
     else:
-        cfg, _, _ = lire_corps_reglages(corps["reglages"])
+        cfg, finitions, application = lire_corps_reglages(corps["reglages"])
     mep, lay = mise_en_page_et_layout(cfg)
     if mep["erreur"]:
         e = mep["erreur"]
@@ -659,6 +663,7 @@ def decouper_chapitre(corps):
                  for i, p in enumerate(plaques, 1)]
         ignores = sorted(bp.IGNORED)
     return {"numero": numero, "titre": titre, "cfg": cfg, "lay": lay, "mep": mep,
+            "finitions": finitions, "application": application,
             "blocs": blocs, "items": items, "plaques": plaques, "feats": feats,
             "ligne_titre": ligne_titre, "ignores": ignores}
 
@@ -764,6 +769,356 @@ def apercu(corps: dict | None = Body(None)):
             })
     return {"chapitre": numero, "titre": titre, "plaques_total": total,
             "mise_en_page": d["mep"], "plaques": plaques}
+
+
+# ======================================================================
+# 4.12 à 4.14  Génération en arrière-plan (une seule à la fois)
+# ======================================================================
+journal = logging.getLogger("braille3d")
+
+MSG_ECHEC = ("Impossible de générer les plaquettes. Aucun fichier partiel n’a été conservé. "
+             "Vérifiez le dossier de sortie et les réglages.")
+MSG_ANNULE = "Génération annulée. Aucun fichier partiel n’a été conservé."
+MSG_DOSSIER = "Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier."
+MSG_DEJA_EN_COURS = "Une génération est déjà en cours. Attendez la fin ou annulez-la."
+PREFIXE_TRAVAIL = ".gen_"                          # dossiers de travail, jamais visibles du front
+VERROU_TACHES = threading.Lock()
+VERROU_ATELIER = threading.Lock()                  # atelier.json : lecture puis écriture d'un bloc
+TACHES: dict = {}
+
+
+class Annulation(Exception):
+    """Levée dans le journal du moteur pour l'arrêter après la plaque en cours."""
+
+
+class Tache:
+    def __init__(self, chapitre, numeros, total, base):
+        self.id = uuid.uuid4().hex[:8]
+        self.chapitre = chapitre
+        self.numeros = numeros                      # plaques à générer, ex. [2, 3]
+        self.total = total                          # plaques du chapitre
+        self.dossier = f"plaques_CH{chapitre}"      # nom affiché (contrat : « plaques_CH1 »)
+        self.final = base / self.dossier
+        self.travail = base / f"{PREFIXE_TRAVAIL}{self.id}_CH{chapitre}"
+        self.etat = "en_cours"
+        self.faites = {}                            # numéro de plaque -> nombre de points
+        self.fichiers = []
+        self.erreur = None
+        self.annulation = threading.Event()
+        self.thread = None
+        self.verrou = threading.Lock()
+
+    def marquer(self, plaque, points):
+        with self.verrou:
+            self.faites[plaque] = points
+
+    def finir(self, etat, fichiers=None, erreur=None):
+        with self.verrou:
+            self.etat, self.fichiers, self.erreur = etat, fichiers or [], erreur
+
+    def instantane(self) -> dict:
+        with self.verrou:
+            restantes = [n for n in self.numeros if n not in self.faites]
+            fini = self.etat == "termine"
+            courante = restantes[0] if restantes and self.etat == "en_cours" else None
+            plaques = [{
+                "numero": n, "fichier": f"CH{self.chapitre}_Plaque_{n}.stl",
+                "etat": "termine" if fini or n in self.faites else "en_cours" if n == courante else "en_attente",
+                "nb_points": self.faites.get(n),
+            } for n in self.numeros]
+            position = len(self.numeros) if fini or not restantes else self.numeros.index(restantes[0]) + 1
+            return {
+                "tache_id": self.id, "chapitre": self.chapitre, "etat": self.etat,
+                "plaque_courante": position, "plaques_a_generer": len(self.numeros),
+                # 100 seulement une fois la fiche et l'archive écrites (état « termine »)
+                "progression": 100 if fini else min(99, arrondi(100 * len(self.faites) / len(self.numeros))),
+                "plaques": plaques, "dossier": self.dossier,
+                "fichiers": list(self.fichiers), "erreur": self.erreur,
+            }
+
+
+def tache_en_cours() -> bool:
+    return any(t.etat == "en_cours" for t in list(TACHES.values()))
+
+
+def dossier_de_sortie(application) -> Path:
+    """Dossier qui recevra plaques_CHn : celui choisi dans les réglages, sinon le dossier de données."""
+    choisi = str(application.get("dossier_sortie") or "").strip()
+    base = dossier_donnees()
+    if choisi:
+        base = Path(choisi) if Path(choisi).is_absolute() else base / choisi
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=base):       # on sait écrire ici
+            pass
+    except (OSError, ValueError):
+        erreur(500, "DOSSIER_INACCESSIBLE", MSG_DOSSIER)
+    return base
+
+
+def lire_options(brut, cfg) -> dict:
+    """Cases « Options de génération » de E5. Absentes : aperçu SVG et ZIP actifs, transcription
+    comme dans les réglages. `couverture` est acceptée mais le moteur ne la fait pas encore."""
+    if brut is None:
+        brut = {}
+    if not isinstance(brut, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Les options de génération doivent être un objet.", "options")
+    options = {"apercu_svg": True, "transcription": cfg.transcription, "zip": True, "couverture": False}
+    for cle in options:
+        if cle in brut:
+            if not isinstance(brut[cle], bool):
+                erreur(400, "REGLAGE_INVALIDE", f"L’option « {cle} » doit valoir true ou false.", "options")
+            options[cle] = brut[cle]
+    return options
+
+
+ORDRE_PLAQUE = {"stl": 0, "svg": 1, "txt": 2}
+
+
+def lister_fichiers(numero, dossier: Path) -> list:
+    """Objets Fichier (§ 2.3) d'un dossier généré : plaque par plaque, puis fichiers du chapitre."""
+    plaques, autres = [], []
+    for f in dossier.iterdir():
+        m = re.fullmatch(rf"CH{re.escape(numero)}_Plaque_(\d+)\.(stl|svg|txt)", f.name)
+        if f.is_file() and m:
+            plaques.append((int(m[1]), ORDRE_PLAQUE[m[2]], f, m[2]))
+    for nom, genre in ((f"CH{numero}_recapitulatif.txt", "recapitulatif"),
+                       (f"CH{numero}_fiche_impression.md", "fiche"),
+                       (f"CH{numero}_plaques.zip", "zip")):
+        if (dossier / nom).is_file():
+            autres.append((None, 0, dossier / nom, genre))
+    return [{
+        "nom": f.name, "type": genre, "plaque": plaque, "taille_octets": f.stat().st_size,
+        "url": f"/api/chapitres/{numero}/zip" if genre == "zip" else f"/api/fichiers/{numero}/{f.name}",
+    } for plaque, _, f, genre in sorted(plaques) + autres]
+
+
+def publier_generation(t, reglages):
+    """Le dossier de travail devient plaques_CHn (l'ancien est remplacé) et le chapitre est mis à jour."""
+    with VERROU_ATELIER:
+        if t.final.exists():
+            shutil.rmtree(t.final)
+        os.replace(t.travail, t.final)
+        atelier = lire_atelier()
+        fiche = atelier["chapitres"].get(t.chapitre)
+        if fiche is not None:
+            fiche.update({"statut": "genere", "nb_plaques": t.total, "plaques_generees": t.numeros,
+                          "dossier": t.dossier, "dossier_chemin": str(t.final),
+                          "date_generation": date.today().isoformat(),
+                          "reglages": reglages_json(*reglages)})
+        atelier["dernier_dossier"] = t.dossier
+        ecrire_atelier(atelier)
+    return lister_fichiers(t.chapitre, t.final)
+
+
+def executer_generation(t, cfg, cours, nom_source, titre, options, reglages):
+    """Corps du thread : generate() du moteur, suivi par son journal (`log`)."""
+    def suivre(ligne):
+        if t.annulation.is_set():                   # l'annulation prend effet après la plaque en cours
+            raise Annulation()
+        m = re.match(r"\s*plaque (\d+)/\d+ : (\d+) points", ligne)
+        if m:
+            t.marquer(int(m[1]), int(m[2]))
+
+    try:
+        with VERROU_MOTEUR, tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / nom_source             # « Cours : cours_sciences.pdf » dans la fiche
+            try:
+                shutil.copyfile(cours, source)
+            except OSError:                             # nom inutilisable sur ce système
+                source = cours
+            bp.generate(str(source), t.chapitre, titre, t.travail, cfg, apercu=options["apercu_svg"],
+                        log=suivre, zip_archive=options["zip"])
+        if t.annulation.is_set():
+            raise Annulation()
+        fichiers = publier_generation(t, reglages)
+        t.finir("termine", fichiers=fichiers)
+    except Annulation:
+        shutil.rmtree(t.travail, ignore_errors=True)
+        t.finir("annule")
+    except (Exception, SystemExit):
+        journal.exception("Échec de la génération du chapitre %s", t.chapitre)
+        shutil.rmtree(t.travail, ignore_errors=True)
+        t.finir("erreur", erreur={"code": "GENERATION_ECHOUEE", "champ": None, "message": MSG_ECHEC})
+    finally:
+        shutil.rmtree(t.travail, ignore_errors=True)
+
+
+@app.post("/api/generer", status_code=202)
+def generer(corps: dict | None = Body(None)):
+    if tache_en_cours():                            # avant tout calcul : le moteur serait occupé
+        erreur(409, "GENERATION_EN_COURS", MSG_DEJA_EN_COURS)
+    d = decouper_chapitre(corps)                    # 404, 400, 422 : comme /api/simulation
+    total = len(d["plaques"])
+    choisies = numeros_selection(corps.get("selection"), total)
+    options = lire_options(corps.get("options"), d["cfg"])
+    base = dossier_de_sortie(d["application"])
+    cfg = replace(d["cfg"], plaques="" if len(choisies) == total else bp._liste_plaques(choisies),
+                  transcription=options["transcription"])
+    with VERROU_TACHES:
+        if tache_en_cours():
+            erreur(409, "GENERATION_EN_COURS", MSG_DEJA_EN_COURS)
+        for ancien in base.glob(f"{PREFIXE_TRAVAIL}*"):   # restes d'une génération interrompue
+            shutil.rmtree(ancien, ignore_errors=True)
+        t = Tache(d["numero"], choisies, total, base)
+        for vieux in [k for k, v in TACHES.items() if v.etat != "en_cours"][:-20]:
+            del TACHES[vieux]                       # on ne garde que les 20 dernières tâches terminées
+        TACHES[t.id] = t
+    fiche = lire_atelier()["chapitres"][d["numero"]]
+    t.thread = threading.Thread(
+        target=executer_generation, daemon=True, name=f"generation-{t.id}",
+        args=(t, cfg, dossier_donnees() / fiche["fichier_cours"], fiche["fichier_source"], d["titre"],
+              options, (d["cfg"], d["finitions"], d["application"])))
+    t.thread.start()
+    return {"tache_id": t.id, "plaques_a_generer": len(choisies), "dossier": t.dossier}
+
+
+def trouver_tache(tache_id) -> Tache:
+    t = TACHES.get(tache_id)
+    if t is None:
+        erreur(404, "TACHE_INTROUVABLE", "Génération introuvable.")
+    return t
+
+
+@app.get("/api/generer/{tache_id}")
+def suivi_generation(tache_id: str):
+    return trouver_tache(tache_id).instantane()
+
+
+@app.post("/api/generer/{tache_id}/annuler")
+def annuler_generation(tache_id: str):
+    t = trouver_tache(tache_id)
+    if t.etat == "en_cours":
+        t.annulation.set()
+        t.thread.join(timeout=300)                  # on répond une fois le dossier nettoyé
+    messages = {
+        "annule": MSG_ANNULE,
+        "termine": "La génération est déjà terminée : rien n’a été annulé.",
+        "erreur": "La génération s’est déjà arrêtée sur une erreur : aucun fichier partiel n’a été conservé.",
+        "en_cours": "L’annulation est en cours : la plaquette en cours se termine, puis les fichiers sont supprimés.",
+    }
+    return {"tache_id": t.id, "etat": t.etat, "message": messages[t.etat]}
+
+
+# ======================================================================
+# 4.20 à 4.22  Téléchargements
+# ======================================================================
+EXTENSIONS_TELECHARGEABLES = {
+    ".stl": "model/stl", ".svg": "image/svg+xml", ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8", ".zip": "application/zip",
+}
+NOM_SIMPLE = re.compile(r"[0-9A-Za-z_][0-9A-Za-z_.-]*")     # ni « / », ni « \ », ni « : », ni « .. »
+
+
+def dossier_genere(numero):
+    """Dossier plaques_CHn d'un chapitre généré (ou None)."""
+    fiche = lire_atelier()["chapitres"].get(numero)
+    if fiche and fiche.get("dossier_chemin"):
+        dossier = Path(fiche["dossier_chemin"])
+        return dossier if dossier.is_dir() else None
+    return None
+
+
+@app.get("/api/fichiers/{numero}/{nom:path}")
+def telecharger_fichier(numero: str, nom: str):
+    dossier = dossier_donnees() / "calibrage" if numero == "calibrage" else dossier_genere(numero)
+    chemin = dossier / nom if dossier is not None and NOM_SIMPLE.fullmatch(nom) else None
+    if (chemin is None or chemin.suffix.lower() not in EXTENSIONS_TELECHARGEABLES
+            or not chemin.is_file() or chemin.resolve().parent != dossier.resolve()):
+        erreur(404, "FICHIER_INTROUVABLE", "Fichier introuvable.")
+    return FileResponse(chemin, filename=nom, media_type=EXTENSIONS_TELECHARGEABLES[chemin.suffix.lower()])
+
+
+@app.get("/api/chapitres/{numero}/zip")
+def telecharger_zip(numero: str):
+    dossier = dossier_genere(numero)
+    if dossier is None:
+        erreur(404, "CHAPITRE_INTROUVABLE", f"Chapitre {numero} introuvable. Importez d’abord le cours.", "chapitre")
+    chemin = dossier / f"CH{numero}_plaques.zip"
+    if not chemin.is_file():                        # pas encore d'archive : on la crée
+        contenu = sorted(f for f in dossier.iterdir() if f.is_file() and f.suffix.lower() != ".zip")
+        if not contenu:
+            erreur(404, "FICHIER_INTROUVABLE", "Fichier introuvable.")
+        bp.make_zip(chemin, contenu)
+    return FileResponse(chemin, filename=chemin.name, media_type="application/zip")
+
+
+def inline(texte: str) -> str:
+    """`code` et **gras** d'une ligne de Markdown (le texte est d'abord protégé)."""
+    texte = html.escape(texte)
+    texte = re.sub(r"`([^`]+)`", r"<code>\1</code>", texte)
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", texte)
+
+
+def fiche_en_html(markdown: str) -> str:
+    """Fiche d'impression (Markdown écrit par fiche_text du moteur) -> page HTML imprimable.
+    Ne gère que ce que fiche_text produit : titres, liste, bloc de code, tableau, paragraphes."""
+    corps, lignes, i = [], markdown.splitlines(), 0
+    while i < len(lignes):
+        ligne = lignes[i]
+        if ligne.startswith("```"):                 # bloc de code : récapitulatif du moteur
+            bloc, i = [], i + 1
+            while i < len(lignes) and not lignes[i].startswith("```"):
+                bloc.append(html.escape(lignes[i])); i += 1
+            corps.append("<pre>" + "\n".join(bloc) + "</pre>")
+        elif ligne.startswith("## "):
+            corps.append(f"<h2>{inline(ligne[3:])}</h2>")
+        elif ligne.startswith("# "):
+            corps.append(f"<h1>{inline(ligne[2:])}</h1>")
+        elif ligne.startswith("- "):
+            items = []
+            while i < len(lignes) and lignes[i].startswith("- "):
+                items.append(f"<li>{inline(lignes[i][2:])}</li>"); i += 1
+            corps.append("<ul>" + "".join(items) + "</ul>"); continue
+        elif ligne.startswith("|"):
+            rangs = []
+            while i < len(lignes) and lignes[i].startswith("|"):
+                cellules = [c.strip() for c in lignes[i].strip().strip("|").split("|")]
+                if not all(set(c) <= set("-: ") for c in cellules):    # saute la ligne « |---|---| »
+                    rangs.append(cellules)
+                i += 1
+            case = lambda c: inline(c).replace("[ ]", "☐")
+            tete = "".join(f"<th>{case(c)}</th>" for c in rangs[0])
+            lignes_html = ["<tr>" + "".join(f"<td>{case(c)}</td>" for c in r) + "</tr>" for r in rangs[1:]]
+            corps.append(f"<table><thead><tr>{tete}</tr></thead><tbody>{''.join(lignes_html)}</tbody></table>")
+            continue
+        elif ligne.strip():
+            corps.append(f"<p>{inline(ligne)}</p>")
+        i += 1
+    titre = next((re.sub(r"<[^>]+>", "", c) for c in corps if c.startswith("<h1>")), "Fiche d’impression")
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{titre}</title>
+<style>
+  body {{ font-family: Arial, Helvetica, sans-serif; max-width: 190mm; margin: 1.5rem auto; padding: 0 1rem; color: #111; line-height: 1.45; }}
+  h1 {{ font-size: 1.5rem; }} h2 {{ font-size: 1.15rem; margin-top: 1.6rem; border-bottom: 1px solid #999; }}
+  pre {{ background: #f4f4f4; padding: .6rem; font-size: .85rem; white-space: pre-wrap; }}
+  table {{ border-collapse: collapse; width: 100%; font-size: .9rem; }}
+  th, td {{ border: 1px solid #555; padding: .3rem .45rem; text-align: left; }} th {{ background: #e8e8e8; }}
+  button {{ font-size: 1rem; padding: .5rem 1rem; margin-bottom: 1rem; }}
+  @media print {{ button {{ display: none; }} body {{ margin: 0; }} }}
+</style>
+</head>
+<body>
+<button onclick="window.print()">Imprimer ou enregistrer en PDF</button>
+{chr(10).join(corps)}
+</body>
+</html>
+"""
+
+
+@app.get("/api/chapitres/{numero}/fiche")
+def fiche_impression(numero: str):
+    dossier = dossier_genere(numero)
+    if dossier is None:
+        erreur(404, "CHAPITRE_INTROUVABLE", f"Chapitre {numero} introuvable. Importez d’abord le cours.", "chapitre")
+    fiche = dossier / f"CH{numero}_fiche_impression.md"
+    if not fiche.is_file():
+        erreur(404, "FICHIER_INTROUVABLE", "Fichier introuvable.")
+    return HTMLResponse(fiche_en_html(fiche.read_text(encoding="utf-8")))
 
 
 # En dernier : "/" sert frontend/index.html, et le reste du dossier (css, js, pages).
