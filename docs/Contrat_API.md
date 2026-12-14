@@ -296,7 +296,9 @@ Valeurs des menus de E5 et E11 (planche « Options et états complémentaires »
 
 Le serveur l'écrit dans `reglages_plaques.ini` (avec `write_config`) à côté du .exe.
 
-**Erreurs** : `422 PLAQUE_HORS_PLATEAU`, `422 PLAQUE_TROP_PETITE`, `400 PLATEAU_MANQUANT`, `400 IMPRIMANTE_INCONNUE`, `400 MATERIAU_INCONNU`.
+**Erreurs** : `422 PLAQUE_HORS_PLATEAU`, `422 PLAQUE_TROP_PETITE`, `400 PLATEAU_MANQUANT`, `400 IMPRIMANTE_INCONNUE`, `400 MATERIAU_INCONNU`, `400 REGLAGE_INVALIDE` (valeur qui n'est pas un nombre, `forme_point` inconnue ou valeur hors des limites de sécurité, voir § 4.6 ; `champ` désigne le réglage fautif).
+
+Les champs absents prennent leur valeur d'origine et les champs inconnus sont ignorés. Rien n'est enregistré si une erreur est renvoyée. Le serveur contrôle d'abord l'imprimante, le matériau et le plateau (400), puis la plaque (422).
 
 E9 « Utiliser 4 h 24 pour les prochaines estimations » = `getReglages()`, puis `minutes_par_plaque = 264`, puis `saveReglages()`.
 
@@ -316,17 +318,30 @@ Affichage dans E5 :
 - `tourner_90: true` → avertissement « tournez-la dans le logiciel de découpe ».
 - `avertissements` → liste de messages orange (points hors norme, épaisseur < 1,5 mm, TPU…).
 
-Seule erreur HTTP possible : `400 PLATEAU_MANQUANT` (imprimante `perso` sans plateau), `400 IMPRIMANTE_INCONNUE`.
+Erreurs HTTP possibles : `400 PLATEAU_MANQUANT` (imprimante `perso` sans plateau), `400 IMPRIMANTE_INCONNUE`, `400 MATERIAU_INCONNU` (matériau absent de `GET /api/options`) et `400 REGLAGE_INVALIDE` (valeur qui n'est pas un nombre, `forme_point` inconnue, ou valeur hors des limites de sécurité : `pas_cellule` et `pas_ligne` entre 1 et 100 mm, `largeur`, `hauteur`, `plateau_x` et `plateau_y` au plus 5000 mm ; `champ` désigne le réglage fautif). Une plaque qui ne convient pas n'est **pas** une erreur HTTP : elle est décrite dans `erreur` (§ 2.2).
+
+`espace_libre_mm` est la marge réelle de chaque côté quand la plaquette est centrée sur le plateau : `(plateau − plaque) / 2` (15 pour une plaque de 170 sur un plateau de 200), sans tenir compte de `marge_plateau`.
 
 ### 4.7 `POST /api/reglages/ini` — importer un fichier .ini
 
 **Entrée** : `multipart/form-data`, champ `fichier` (le .ini). **Sortie 200** : l'objet `Reglages` lu. Il n'est **pas** enregistré : le front le met dans le formulaire, puis l'utilisatrice enregistre (E11) ou continue (E5).
 
-**Erreurs** : `400 FORMAT_NON_PRIS_EN_CHARGE` (pas un .ini), `400 PARAMETRE_INCONNU` (« reglages.ini : paramètre inconnu 'xxx' (section [plaque]) »).
+Les champs absents du fichier prennent leur valeur d'origine. Le fichier peut être en UTF-8 ou en Windows-1252 (Bloc-notes). Il peut contenir, en plus des sections de `write_config`, les sections `[finitions]` (`trous_reliure`, `rayon_coins`) et `[application]` (`nom_imprimante`, `dossier_sortie`).
+
+**Erreurs**
+
+| HTTP | `code` | `message` | `champ` |
+|---|---|---|---|
+| 400 | `FICHIER_MANQUANT` | Choisissez un fichier de réglages .ini. | `fichier` |
+| 400 | `FORMAT_NON_PRIS_EN_CHARGE` (pas un .ini) | Choisissez un fichier de réglages .ini. | `fichier` |
+| 400 | `PARAMETRE_INCONNU` | `reglages.ini : paramètre inconnu 'xxx' (section [plaque])` | `null` |
+| 400 | `REGLAGE_INVALIDE` (valeur illisible, ou fichier sans sections) | `reglages.ini : …` | `null` ou `fichier` |
 
 ### 4.8 `GET /api/reglages/ini` — exporter
 
-Téléchargement direct de `reglages_plaques.ini` (fichier commenté produit par `write_config`). Lien : `API.urls.exportIni()`.
+Téléchargement direct de `reglages_plaques.ini` (fichier commenté produit par `write_config`, suivi des sections `[finitions]` et `[application]`). Lien : `API.urls.exportIni()`.
+
+**Sortie 200** : texte UTF-8 (`text/plain`), avec `Content-Disposition: attachment; filename="reglages_plaques.ini"`. Si aucun réglage n'a encore été enregistré (ou si le fichier enregistré est illisible), le serveur renvoie le fichier des valeurs d'origine ; l'export n'écrit jamais rien sur le disque. **Pas d'erreur** possible. Le fichier exporté peut être réimporté par `POST /api/reglages/ini` ; il ne convient pas à l'option `--config` de la ligne de commande du moteur, qui refuse les sections `[finitions]` et `[application]`.
 
 Pour exporter les réglages **en cours d'édition** dans E5 (pas encore enregistrés), le front peut faire `PUT /api/reglages` puis ouvrir ce lien.
 
@@ -797,6 +812,7 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `IMPRIMANTE_INCONNUE` | 400 | réglages |
 | `MATERIAU_INCONNU` | 400 | réglages |
 | `PLATEAU_MANQUANT` | 400 | réglages (`perso` sans plateau) |
+| `REGLAGE_INVALIDE` | 400 | réglages, .ini (valeur illisible ou hors limites, fichier .ini sans sections) |
 | `PLAQUE_HORS_PLATEAU` | 422 | réglages, simulation, aperçu, génération |
 | `PLAQUE_TROP_PETITE` | 422 | idem |
 | `SELECTION_INVALIDE` | 400 | simulation, génération |

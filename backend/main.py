@@ -4,6 +4,7 @@ Le contrat est docs/Contrat_API.md. Le moteur (braille_plates.py) n'est pas modi
 quand un nom ou un message diffère du contrat, c'est ce fichier qui traduit.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -11,11 +12,12 @@ import sys
 import tempfile
 import threading
 import uuid
-from configparser import ConfigParser
+from configparser import ConfigParser, Error as ConfigError
+from dataclasses import fields, replace
 from datetime import date
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.staticfiles import StaticFiles
 
 import braille_plates as bp
@@ -52,35 +54,276 @@ def dossier_donnees() -> Path:
 
 
 # ======================================================================
-# Réglages (lecture seule pour l'instant : /api/etat et /api/import)
+# Réglages : objet Reglages (§ 2.1) <-> Config du moteur <-> reglages_plaques.ini
 # ======================================================================
-def lire_ini():
-    """-> (Config, section [application]) lus dans reglages_plaques.ini.
+CHAMPS_MOTEUR = {f.name: f for f in fields(bp.Config)}
 
-    Le contrat dit que load_config ignore la section [application] ; ce n'est pas le cas
-    de ce moteur (il refuse tout paramètre inconnu). On la sépare donc avant de lui passer
-    le fichier. Fichier absent ou invalide : réglages d'origine (l'état ne doit pas échouer).
-    """
-    chemin = dossier_donnees() / "reglages_plaques.ini"
-    if not chemin.is_file():
-        return bp.Config(), {}
-    cp = ConfigParser()
-    try:
-        cp.read(chemin, encoding="utf-8")
-        application = dict(cp["application"]) if cp.has_section("application") else {}
-        cp.remove_section("application")
-        with tempfile.TemporaryDirectory() as tmp:
-            sans_app = Path(tmp) / "reglages.ini"
-            with open(sans_app, "w", encoding="utf-8") as f:
-                cp.write(f)
-            return bp.load_config(sans_app, bp.Config()), application
-    except (SystemExit, Exception):
-        return bp.Config(), {}
+# Ordre et noms du contrat (§ 2.1), sans le bloc "application" ; `plaques` du moteur n'y est pas
+# (la sélection de plaques voyage avec chaque simulation / génération).
+REGLAGES_CHAMPS = (
+    "imprimante", "plateau_x", "plateau_y", "diametre_buse", "debit",
+    "largeur", "hauteur", "epaisseur", "taille_auto", "marge", "marge_plateau",
+    "entete", "pied", "encoche", "trous_reliure", "rayon_coins",
+    "diametre_point", "hauteur_point", "ecart_points", "pas_cellule", "pas_ligne",
+    "forme_point", "table_braille", "materiau", "minutes_par_plaque", "prix_kg_fcfa",
+    "transcription",
+)
+# Champs du contrat que ce moteur n'a pas encore (F18, F19) : le serveur les garde à part,
+# dans la section [finitions] du .ini. Dès que le moteur les aura, ils passeront dans Config.
+FINITIONS_SERVEUR = tuple(k for k in ("trous_reliure", "rayon_coins") if k not in CHAMPS_MOTEUR)
+APPLICATION_DEFAUT = {"nom_imprimante": "", "dossier_sortie": ""}
+FORMES_POINT = ("dome", "cylindre")
+# Garde-fous : le moteur boucle sans fin si pas_cellule <= 0, et très longtemps si une
+# dimension est énorme. Ces limites évitent de bloquer le serveur sur une saisie absurde.
+BORNES = {"pas_cellule": (1, 100), "pas_ligne": (1, 100), "largeur": (None, 5000),
+          "hauteur": (None, 5000), "plateau_x": (None, 5000), "plateau_y": (None, 5000)}
+NOM_INI = "reglages_plaques.ini"
 
 
 def nombre(x):
     """180.0 -> 180 (le contrat montre des entiers pour les dimensions rondes)."""
     return int(x) if isinstance(x, float) and x.is_integer() else x
+
+
+def reglages_origine():
+    return bp.Config(), {k: 0.0 for k in FINITIONS_SERVEUR}, dict(APPLICATION_DEFAUT)
+
+
+def reglages_json(cfg, finitions, application) -> dict:
+    """Config (+ parties gardées par le serveur) -> objet Reglages du contrat."""
+    out = {}
+    for k in REGLAGES_CHAMPS:
+        v = getattr(cfg, k) if k in CHAMPS_MOTEUR else finitions[k]
+        out[k] = nombre(v)
+    out["application"] = dict(application)
+    return out
+
+
+def une_ligne(valeur) -> str:
+    return " ".join(str(valeur).split())          # une valeur de .ini tient sur une ligne
+
+
+def serialiser_ini(cfg, finitions, application) -> str:
+    """Texte du .ini : fichier commenté de write_config + sections gardées par le serveur."""
+    with tempfile.TemporaryDirectory() as tmp:
+        chemin = Path(tmp) / NOM_INI              # le nom apparaît dans l'en-tête commenté
+        bp.write_config(chemin, cfg)
+        texte = chemin.read_text(encoding="utf-8")
+    if FINITIONS_SERVEUR:
+        texte += ("# Finitions (trous de reliure, coins arrondis, en mm ; 0 = aucun)\n[finitions]\n"
+                  + "".join(f"{k} = {nombre(float(finitions[k]))}\n" for k in FINITIONS_SERVEUR) + "\n")
+    texte += ("# Application (ignorée par la ligne de commande du moteur)\n[application]\n"
+              + "".join(f"{k} = {une_ligne(application[k])}\n" for k in APPLICATION_DEFAUT))
+    return texte
+
+
+def ecrire_texte(chemin: Path, texte: str):
+    tmp = chemin.with_suffix(".tmp")
+    tmp.write_text(texte, encoding="utf-8")
+    os.replace(tmp, chemin)                       # jamais de fichier à moitié écrit
+
+
+def enregistrer_reglages(cfg, finitions, application):
+    ecrire_texte(dossier_donnees() / NOM_INI, serialiser_ini(cfg, finitions, application))
+
+
+def analyser_ini(texte: str, nom: str):
+    """Texte d'un .ini -> (Config, finitions, application), à partir des valeurs d'origine.
+
+    Les sections [application] et [finitions] sont lues ici ; le reste va à load_config du
+    moteur. (Le contrat dit que load_config ignore [application] : ce n'est pas le cas de ce
+    moteur, qui refuse tout paramètre inconnu.) Erreurs au format du contrat.
+    """
+    cp = ConfigParser(interpolation=None)
+    try:
+        cp.read_string(texte)
+    except ConfigError:
+        erreur(400, "REGLAGE_INVALIDE", f"{nom} : fichier de réglages illisible "
+               "(il doit contenir des sections [..] et des lignes « nom = valeur »).", "fichier")
+    cfg0, finitions, application = reglages_origine()
+    for section, permis in (("application", APPLICATION_DEFAUT), ("finitions", FINITIONS_SERVEUR)):
+        if not cp.has_section(section):
+            continue
+        for k, v in cp.items(section):
+            if k not in permis:
+                erreur(400, "PARAMETRE_INCONNU", f"{nom} : paramètre inconnu '{k}' (section [{section}])")
+            if section == "application":
+                application[k] = une_ligne(v)
+            else:
+                try:
+                    finitions[k] = float(v.replace(",", "."))
+                except ValueError:
+                    erreur(400, "REGLAGE_INVALIDE", f"{nom} : valeur invalide pour '{k}' : {v}")
+        cp.remove_section(section)
+    with tempfile.TemporaryDirectory() as tmp:
+        sans_serveur = Path(tmp) / NOM_INI
+        with open(sans_serveur, "w", encoding="utf-8") as f:
+            cp.write(f)
+        try:
+            cfg = bp.load_config(sans_serveur, cfg0)
+        except SystemExit as e:
+            m = re.search(r"parametre inconnu '(.*)' \(section \[(.*)\]\)", str(e))
+            if m:
+                erreur(400, "PARAMETRE_INCONNU",
+                       f"{nom} : paramètre inconnu '{m[1]}' (section [{m[2]}])")
+            erreur(400, "REGLAGE_INVALIDE", f"{nom} : {e}")
+        except (ValueError, ConfigError) as e:
+            erreur(400, "REGLAGE_INVALIDE", f"{nom} : une valeur est invalide ({e}).")
+    return cfg, finitions, application
+
+
+def lire_reglages():
+    """Réglages par défaut enregistrés (reglages_plaques.ini), ou ceux d'origine.
+
+    Fichier absent ou abîmé (modifié à la main) : réglages d'origine, pour que l'application
+    reste utilisable ; un nouvel enregistrement réécrit le fichier.
+    """
+    chemin = dossier_donnees() / NOM_INI
+    if not chemin.is_file():
+        return reglages_origine()
+    try:
+        return analyser_ini(chemin.read_text(encoding="utf-8-sig"), NOM_INI)
+    except (HTTPException, UnicodeDecodeError):
+        return reglages_origine()
+
+
+def lire_corps_reglages(corps):
+    """Objet Reglages reçu en JSON -> (Config, finitions, application).
+
+    Comme au § 7 du contrat : les champs absents prennent la valeur d'origine, les champs
+    inconnus sont ignorés. Les valeurs sont converties par le moteur (_convert).
+    """
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez un objet Reglages au format JSON.")
+    cfg0, finitions, application = reglages_origine()
+    changements = {}
+    for k, v in corps.items():
+        if k in CHAMPS_MOTEUR and k != "plaques":
+            champ = CHAMPS_MOTEUR[k]
+        elif k in FINITIONS_SERVEUR:
+            champ = None
+        else:
+            continue
+        try:
+            valeur = float(str(v).replace(",", ".")) if champ is None else bp._convert(champ, v)
+        except (ValueError, TypeError):
+            erreur(400, "REGLAGE_INVALIDE", f"Valeur invalide pour « {k} » : {v}", k)
+        if isinstance(valeur, float) and not math.isfinite(valeur):
+            erreur(400, "REGLAGE_INVALIDE", f"Valeur invalide pour « {k} » : {v}", k)
+        if champ is None:
+            finitions[k] = valeur
+        else:
+            changements[k] = valeur
+    if isinstance(corps.get("application"), dict):
+        for k in APPLICATION_DEFAUT:
+            if k in corps["application"]:
+                application[k] = une_ligne(corps["application"][k])
+    return replace(cfg0, **changements), finitions, application
+
+
+def verifier_config(cfg):
+    """Erreurs HTTP 400 du contrat : imprimante, matériau, plateau, valeurs impossibles."""
+    try:
+        cfg.preset()
+    except SystemExit:
+        erreur(400, "IMPRIMANTE_INCONNUE", f"Imprimante inconnue : {cfg.imprimante}", "imprimante")
+    if cfg.materiau not in bp.MATERIAUX:
+        erreur(400, "MATERIAU_INCONNU",
+               f"Matériau inconnu : {cfg.materiau} (choix : {', '.join(bp.MATERIAUX)})", "materiau")
+    try:
+        cfg.bed
+    except SystemExit:
+        erreur(400, "PLATEAU_MANQUANT", "Indiquez la largeur et la profondeur du plateau.", "plateau_x")
+    if cfg.forme_point not in FORMES_POINT:
+        erreur(400, "REGLAGE_INVALIDE",
+               f"Forme de point inconnue : {cfg.forme_point} (choix : {', '.join(FORMES_POINT)})",
+               "forme_point")
+    for k, (bas, haut) in BORNES.items():
+        v = getattr(cfg, k)
+        if (bas is not None and v < bas) or (haut is not None and v > haut):
+            plage = f"au moins {bas} mm" if haut is None else f"au plus {haut} mm" if bas is None \
+                else f"entre {bas} et {haut} mm"
+            erreur(400, "REGLAGE_INVALIDE", f"« {k} » doit être {plage}.", k)
+
+
+# ----------------------------------------------------------------------
+# MiseEnPage (§ 2.2) : compute_layout du moteur, traduit pour le contrat
+# ----------------------------------------------------------------------
+# Le moteur écrit sans accents ; on les remet (contrat § 7). Sans effet si le moteur en a déjà.
+ACCENTS = (
+    ("tournee de 90 degres", "tournée de 90°"), ("decoupe", "découpe"), ("regler", "régler"),
+    ("caracteres", "caractères"), ("coupes.", "coupés."), (" a ", " à "),
+    ("rapproches", "rapprochés"), ("rapprochees", "rapprochées"), ("l'impression", "l’impression"),
+    ("mal formes", "mal formés"), ("prevoir >=", "prévoir ≥"), ("Epaisseur", "Épaisseur"),
+    ("En-tete tres court", "En-tête très court"), ("tronque.", "tronqué."),
+)
+
+
+def accentuer(message: str) -> str:
+    if message == bp.MATERIAUX["TPU"][4]:         # avertissement TPU : même texte que /api/options
+        return CONSEILS["TPU"]
+    for sans, avec in ACCENTS:
+        message = message.replace(sans, avec)
+    return message
+
+
+def plaque_demandee(cfg):
+    """Dimensions de plaque que compute_layout aurait utilisées (pour décrire une erreur)."""
+    bx, by = cfg.bed
+    if cfg.taille_auto:
+        m = max(5, cfg.marge_plateau)
+        return bx - 2 * m, by - 2 * m
+    return cfg.largeur, cfg.hauteur
+
+
+def mise_en_page_json(cfg, plaque, cols, rows, tient, tourner, libre, avertissements, err):
+    bx, by = cfg.bed
+    return {
+        "plateau": {"x": nombre(bx), "y": nombre(by)},
+        "plaque": {"largeur": nombre(float(plaque[0])), "hauteur": nombre(float(plaque[1])),
+                   "epaisseur": nombre(cfg.epaisseur)},
+        "caracteres_par_ligne": cols,
+        "lignes_par_plaque": rows,
+        "cellules_par_plaque": cols * rows,
+        "tient_sur_plateau": tient,
+        "tourner_90": tourner,
+        "espace_libre_mm": nombre(float(libre)),
+        "avertissements": avertissements,
+        "erreur": err,
+    }
+
+
+def calculer_mise_en_page(cfg) -> dict:
+    """compute_layout -> objet MiseEnPage. Une plaque impossible n'est pas une erreur HTTP :
+    elle est décrite dans `erreur` (§ 2.2) ; l'appelant décide quoi en faire."""
+    verifier_config(cfg)
+    try:
+        lay = bp.compute_layout(cfg)
+    except SystemExit as e:
+        msg = str(e)
+        m = re.search(r"La plaque (\S+) x (\S+) mm ne tient pas sur le plateau (\S+) x (\S+) mm", msg)
+        if m:
+            libre = (f" (en laissant {cfg.marge_plateau:g} mm d’espace libre autour)"
+                     if cfg.marge_plateau > 0 else "")
+            err = {"code": "PLAQUE_HORS_PLATEAU", "champ": "largeur",
+                   "message": f"La plaque {m[1]} × {m[2]} mm ne tient pas sur le plateau "
+                              f"{m[3]} × {m[4]} mm{libre}. Réduisez la taille ou cochez "
+                              "« Plus grande plaquette possible »."}
+            return mise_en_page_json(cfg, (float(m[1]), float(m[2])), 0, 0, False, False, 0, [], err)
+        m = re.search(r"Plaque trop petite : (\d+) cellules x (\d+) lignes", msg)
+        if m:
+            cols, rows = int(m[1]), int(m[2])
+            err = {"code": "PLAQUE_TROP_PETITE", "champ": "largeur",
+                   "message": f"Plaque trop petite : {cols} cellule{'s' if cols > 1 else ''} × "
+                              f"{rows} ligne{'s' if rows > 1 else ''}. "
+                              "Agrandissez la plaque ou réduisez les marges."}
+            return mise_en_page_json(cfg, plaque_demandee(cfg), cols, rows, False, False, 0, [], err)
+        erreur(400, "REGLAGE_INVALIDE", accentuer(msg))
+    bx, by = cfg.bed
+    W, H = (lay.H, lay.W) if lay.rotate_hint else (lay.W, lay.H)     # sens réel sur le plateau
+    libre = max(0, min(bx - W, by - H) / 2)       # marge réelle de chaque côté, plaquette centrée (E5)
+    return mise_en_page_json(cfg, (lay.W, lay.H), lay.cols, lay.rows, True, lay.rotate_hint,
+                             libre, [accentuer(w) for w in lay.warnings], None)
 
 
 # ======================================================================
@@ -114,7 +357,7 @@ TABLES_BRAILLE = [{"id": "fr-bfu-comp6.utb", "nom": "Braille français intégral
 
 @app.get("/api/etat")
 def etat():
-    cfg, application = lire_ini()
+    cfg, _, application = lire_reglages()
     try:
         px, py = (nombre(v) for v in cfg.bed)
     except SystemExit:                            # imprimante "perso" sans plateau
@@ -182,6 +425,68 @@ def options():
 
 
 # ======================================================================
+# 4.3 à 4.8  Réglages
+# ======================================================================
+@app.get("/api/reglages")
+def get_reglages():
+    return reglages_json(*lire_reglages())
+
+
+@app.put("/api/reglages")
+def put_reglages(corps: dict | None = Body(None)):
+    cfg, finitions, application = lire_corps_reglages(corps)
+    mep = calculer_mise_en_page(cfg)                  # 400 si imprimante/matériau/plateau
+    if mep["erreur"]:                                 # 422 : la plaque ne convient pas
+        e = mep["erreur"]
+        erreur(422, e["code"], e["message"], e["champ"])
+    enregistrer_reglages(cfg, finitions, application)
+    return reglages_json(cfg, finitions, application)
+
+
+@app.post("/api/reglages/reinitialiser")
+def reinitialiser_reglages():
+    origine = reglages_origine()
+    enregistrer_reglages(*origine)
+    return reglages_json(*origine)
+
+
+@app.post("/api/reglages/verifier")
+def verifier_reglages(corps: dict | None = Body(None)):
+    cfg, _, _ = lire_corps_reglages(corps)
+    return calculer_mise_en_page(cfg)                 # 200 même si la plaque ne tient pas
+
+
+@app.post("/api/reglages/ini")
+def importer_ini(fichier: UploadFile | None = File(None)):
+    message = "Choisissez un fichier de réglages .ini."
+    if fichier is None or not fichier.filename:
+        erreur(400, "FICHIER_MANQUANT", message, "fichier")
+    nom = Path(fichier.filename).name
+    if Path(nom).suffix.lower() != ".ini":
+        erreur(400, "FORMAT_NON_PRIS_EN_CHARGE", message, "fichier")
+    brut = fichier.file.read()
+    try:
+        texte = brut.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texte = brut.decode("cp1252", errors="replace")   # .ini enregistré par le Bloc-notes
+    return reglages_json(*analyser_ini(texte, nom))       # lu, pas enregistré
+
+
+@app.get("/api/reglages/ini")
+def exporter_ini():
+    chemin = dossier_donnees() / NOM_INI
+    texte = serialiser_ini(*reglages_origine())
+    if chemin.is_file():
+        try:                                           # le fichier enregistré, tel quel
+            analyser_ini(chemin.read_text(encoding="utf-8-sig"), NOM_INI)
+            texte = chemin.read_text(encoding="utf-8-sig")
+        except (HTTPException, UnicodeDecodeError):
+            pass
+    return Response(texte, media_type="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{NOM_INI}"'})
+
+
+# ======================================================================
 # 4.9  POST /api/import
 # ======================================================================
 VERROU_MOTEUR = threading.Lock()   # bp.IGNORED est global : un import à la fois
@@ -234,7 +539,7 @@ def importer(fichier: UploadFile | None = File(None),
         with open(temporaire, "wb") as sortie:
             shutil.copyfileobj(fichier.file, sortie)
 
-        cfg, _ = lire_ini()
+        cfg, _, _ = lire_reglages()
         with VERROU_MOTEUR:
             bp.IGNORED.clear()
             try:
