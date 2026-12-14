@@ -24,9 +24,11 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import braille_plates as bp
 
@@ -51,6 +53,16 @@ async def requete_invalide(request, exc):
     Sans ça FastAPI répondrait 422 avec son propre format."""
     return JSONResponse(status_code=400, content={"detail": {
         "code": "REGLAGE_INVALIDE", "message": "Envoyez la requête au format JSON (un objet).", "champ": None}})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_erreur(request, exc):
+    """Adresse /api/... qui n'existe pas (ou mauvaise méthode) : 404 au format du contrat au lieu du
+    texte brut de FastAPI. Les erreurs du contrat (detail = objet) et les pages du front passent telles quelles."""
+    if exc.status_code in (404, 405) and isinstance(exc.detail, str) and request.url.path.startswith("/api/"):
+        return JSONResponse(status_code=404, content={"detail": {
+            "code": "ROUTE_INCONNUE", "message": "Cette adresse de l’API n’existe pas.", "champ": None}})
+    return await http_exception_handler(request, exc)
 
 
 def dossier_donnees() -> Path:
@@ -1470,8 +1482,12 @@ def trouver_trancheur():
 def decouper_gcode(trancheur, stl: Path, gcode: Path):
     """Commande de la § 4.26 : prusa-slicer --export-gcode --layer-height 0.12. Lève OSError si le
     programme est introuvable, CalledProcessError ou TimeoutExpired s'il échoue."""
-    subprocess.run([trancheur, "--export-gcode", "--layer-height", HAUTEUR_COUCHE, "-o", str(gcode), str(stl)],
-                   check=True, capture_output=True, timeout=DELAI_DECOUPE)
+    profil = os.environ.get("PRUSA_PROFIL", "").strip()     # profil .ini exporté de PrusaSlicer (imprimante, filament)
+    if profil and not Path(profil).is_file():
+        raise OSError("profil PrusaSlicer introuvable")      # DECOUPE_ECHOUEE (pas TRANCHEUR_ABSENT)
+    option_profil = ["--load", profil] if profil else []     # avant --layer-height : la hauteur de couche l'emporte
+    subprocess.run([trancheur, "--export-gcode", *option_profil, "--layer-height", HAUTEUR_COUCHE,
+                    "-o", str(gcode), str(stl)], check=True, capture_output=True, timeout=DELAI_DECOUPE)
 
 
 def adresse_imprimante(brut) -> str:
