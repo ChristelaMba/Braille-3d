@@ -1,0 +1,6 @@
+.venv
+__pycache__
+generated_files
+dist
+build
+*.stl
