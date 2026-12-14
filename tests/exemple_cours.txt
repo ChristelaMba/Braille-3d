@@ -1,0 +1,7 @@
+# Chapitre 1 : L'ordinateur
+
+L'ordinateur est une machine électronique qui traite des informations. En 1945, John von Neumann a décrit l'architecture utilisée aujourd'hui encore : 4 éléments principaux.
+
+Le processeur (CPU) exécute 3 milliards d'opérations par seconde ! La mémoire vive (RAM) conserve les données pendant le travail ; elle est effacée à l'arrêt. Où sont stockés les fichiers ? Sur le disque dur, à côté du système d'exploitation.
+
+Élève, garçon, Noël, cœur, île, août, être, hôpital, 12,5 % et 2026.
