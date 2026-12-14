@@ -596,7 +596,10 @@
     },
 
     async supprimerChapitre(n) {
-      await attendre(); getChapitre(n); delete M.chapitres[String(n)];
+      await attendre(); getChapitre(n);
+      if (Object.values(M.taches).some((t) => t.chapitre === String(n) && !t.annule && t.pas < t.nums.length))
+        throw new ApiError(409, "GENERATION_EN_COURS", "Une génération est déjà en cours. Attendez la fin ou annulez-la.", null);
+      delete M.chapitres[String(n)];
       return { ok: true, message: `Chapitre ${n} et ses fichiers supprimés.` };
     },
 
@@ -623,7 +626,7 @@
           { bande: 3, nom: "Points larges", diametre_point: 1.8, hauteur_point: 0.9 },
         ],
         fichiers: [f("CALIBRAGE.stl"), { nom: "CALIBRAGE.svg", type: "svg", url: `${BASE}/api/fichiers/calibrage/CALIBRAGE.svg` },
-          ...(kit ? [f("bande1/CALIBRAGE.stl"), f("bande2/CALIBRAGE.stl"), f("bande3/CALIBRAGE.stl")] : [])],
+          ],                                               // « kit » : sans effet pour l'instant (voir contrat § 4.23)
         consigne: "Touchez les 3 bandes et choisissez la plus lisible.",
       };
     },

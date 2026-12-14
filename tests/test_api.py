@@ -1,5 +1,7 @@
 """Tests du serveur FastAPI (backend/main.py), d'après docs/Contrat_API.md."""
 import io
+import shutil
+from datetime import date
 import json
 
 import pytest
@@ -1101,6 +1103,8 @@ def test_apercu_sans_reglages_utilise_ceux_enregistres():
 # 4.12 à 4.14  Génération   et   4.20 à 4.22  Téléchargements
 # ======================================================================
 import io
+import shutil
+from datetime import date
 import struct
 import threading
 import time
@@ -1687,3 +1691,515 @@ def test_liste_des_fichiers_dans_l_ordre_du_contrat(faux_stl):
         "CH1_Plaque_1.stl", "CH1_Plaque_1.svg", "CH1_Plaque_1.txt", "CH1_recapitulatif.txt",
         "CH1_fiche_impression.md", "CH1_plaques.zip"]
     assert all(set(f) == {"nom", "type", "plaque", "taille_octets", "url"} for f in d["fichiers"])
+
+
+# ======================================================================
+# 4.15 à 4.19  Chapitres   et   4.23 / 4.24  Calibrage
+# ======================================================================
+@pytest.fixture(autouse=True)
+def explorateur(monkeypatch):
+    """Jamais de vraie fenêtre d'explorateur pendant les tests : on note le dossier demandé."""
+    ouverts = []
+    monkeypatch.setattr(main, "ouvrir_dans_explorateur", ouverts.append)
+    return ouverts
+
+
+def liste(**params):
+    r = client.get("/api/chapitres", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def detail(n="1"):
+    r = client.get(f"/api/chapitres/{n}")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def suivre(n, numero, corps):
+    return client.patch(f"/api/chapitres/{n}/suivi/{numero}", json=corps)
+
+
+CHAMPS_RESUME = {"chapitre", "titre", "fichier_source", "date", "nb_plaques", "duree_totale_min",
+                 "cout_total_fcfa", "statut", "plaques_imprimees", "dossier"}
+
+
+# ---------------------------------------------------------------- 4.15 liste
+def test_liste_vide_au_depart():
+    assert liste() == {"total": 0, "chapitres": []}
+
+
+def test_un_chapitre_seulement_importe_n_est_pas_dans_la_liste():
+    creer_cours()
+    assert liste() == {"total": 0, "chapitres": []}
+
+
+def test_liste_d_un_chapitre_genere(faux_stl):
+    chapitre_genere()
+    r = liste()
+    assert r["total"] == 1 and set(r["chapitres"][0]) == CHAMPS_RESUME
+    c = r["chapitres"][0]
+    assert (c["chapitre"], c["titre"], c["nb_plaques"], c["statut"], c["plaques_imprimees"], c["dossier"]) == \
+        ("1", "Introduction aux sciences", 3, "genere", 0, "plaques_CH1")
+    assert c["fichier_source"] == "cours.txt" and c["date"] == date.today().isoformat()
+    assert c["duree_totale_min"] == 810                               # 3 plaques × 270 min (réglages)
+    plaques = detail()["plaques"]                                     # chaque plaque a son nombre de points
+    assert c["cout_total_fcfa"] == sum(p["cout_fcfa"] for p in plaques) > 0
+
+
+def test_liste_les_chiffres_suivent_les_reglages_du_chapitre(faux_stl):
+    creer_cours()
+    generer(chapitre="1", reglages={**REG_270, "minutes_par_plaque": 100, "prix_kg_fcfa": 40000})
+    c = liste()["chapitres"][0]
+    assert c["duree_totale_min"] == 300
+    p = detail()["plaques"][0]
+    assert p["duree_estimee_min"] == 100 and p["cout_fcfa"] == arrondi_test(p["filament_g"] * 40)
+    client.put("/api/reglages", json={**REG_270, "minutes_par_plaque": 999})   # réglages par défaut : sans effet
+    assert liste()["chapitres"][0]["duree_totale_min"] == 300
+
+
+def arrondi_test(x):
+    return int(x + 0.5)
+
+
+def test_liste_du_plus_recent_au_plus_ancien(faux_stl, donnees):
+    for n in ("1", "2", "3"):
+        creer_cours("# Cours\n\nUn texte.", chapitre=n)
+    for n in ("2", "3", "1"):                                         # ordre de génération : 2, 3, 1
+        generer(chapitre=n)
+    assert [c["chapitre"] for c in liste()["chapitres"]] == ["1", "3", "2"]
+    a = atelier(donnees)                                              # même jour : on départage à l'heure
+    a["chapitres"]["2"]["date_generation"] = "2026-01-01"
+    ecrire = main.ecrire_atelier
+    ecrire(a)
+    assert [c["chapitre"] for c in liste()["chapitres"]] == ["1", "3", "2"]
+    a["chapitres"]["1"]["date_generation"] = "2025-01-01"
+    ecrire(a)
+    assert [c["chapitre"] for c in liste()["chapitres"]] == ["3", "2", "1"]
+
+
+def test_liste_recherche_par_titre_ou_numero(faux_stl):
+    importer("a.txt", b"Le cycle de l eau.", chapitre="1", titre="Le cycle de l'eau")
+    importer("b.txt", b"Les etats.", chapitre="12", titre="Les états de la matière")
+    generer(chapitre="1")
+    generer(chapitre="12")
+    assert {c["chapitre"] for c in liste(recherche="CYCLE")["chapitres"]} == {"1"}
+    assert {c["chapitre"] for c in liste(recherche="états")["chapitres"]} == {"12"}
+    assert {c["chapitre"] for c in liste(recherche="12")["chapitres"]} == {"12"}
+    assert {c["chapitre"] for c in liste(recherche="1")["chapitres"]} == {"1", "12"}
+    assert liste(recherche="zzz") == {"total": 0, "chapitres": []}
+    assert liste(recherche="  ")["total"] == 2                       # recherche vide = pas de filtre
+
+
+def test_liste_filtre_par_statut(faux_stl):
+    for n in ("1", "2", "3"):
+        chapitre_genere("# Cours\n\nUn texte.", chapitre=n)
+    suivre("2", 1, {"imprimee": True})                                # chapitre 2 : 1 plaque sur 1 -> imprimé
+    suivre("3", 1, {"imprimee": False})
+    assert {c["chapitre"] for c in liste(statut="genere")["chapitres"]} == {"1", "3"}
+    assert [c["chapitre"] for c in liste(statut="imprime")["chapitres"]] == ["2"]
+    assert liste(statut="en_impression")["total"] == 0
+    assert liste(statut="imprime", recherche="zzz")["total"] == 0
+    assert liste(statut="importe")["total"] == 0                      # jamais dans la liste
+    assert liste(statut="nimporte_quoi")["total"] == 0
+
+
+def test_chapitre_dont_le_dossier_a_disparu_n_est_plus_liste(faux_stl, donnees):
+    chapitre_genere()
+    shutil.rmtree(donnees / "plaques_CH1")
+    assert liste()["total"] == 0
+    verifier_erreur(client.get("/api/chapitres/1"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+
+
+# ---------------------------------------------------------------- 4.16 détail
+def test_detail_d_un_chapitre(faux_stl):
+    chapitre_genere()
+    d = detail()
+    assert set(d) == CHAMPS_RESUME | {"reglages", "impression", "plaques", "fichiers"}
+    assert {k: d[k] for k in CHAMPS_RESUME} == liste()["chapitres"][0]
+    assert d["reglages"]["minutes_par_plaque"] == 270 and d["reglages"]["imprimante"] == "perso"
+    assert d["reglages"]["plateau_x"] == 200
+    imp = d["impression"]
+    assert set(imp) == {"nom_imprimante", "plateau_x", "plateau_y", "materiau", "temp_buse", "temp_plateau",
+                        "hauteur_couche", "remplissage", "filament_total_g"}
+    assert (imp["plateau_x"], imp["plateau_y"], imp["materiau"]) == (200, 200, "PLA")
+    assert imp["nom_imprimante"] == "Imprimante personnalisée (saisir le plateau)"
+    assert imp["temp_buse"] == "190–215 °C" and imp["temp_plateau"] == "55–60 °C"
+    assert imp["hauteur_couche"] == "0,12 mm (calibrage : 0,10 mm)" and imp["remplissage"] == "15–20 %"
+    assert [p["numero"] for p in d["plaques"]] == [1, 2, 3]
+    p = d["plaques"][0]
+    assert set(p) == {"numero", "fichier", "url", "duree_estimee_min", "filament_g", "cout_fcfa",
+                      "imprimee", "lue", "duree_reelle_min", "remarque"}
+    assert (p["fichier"], p["url"], p["duree_estimee_min"]) == \
+        ("CH1_Plaque_1.stl", "/api/fichiers/1/CH1_Plaque_1.stl", 270)
+    assert (p["imprimee"], p["lue"], p["duree_reelle_min"], p["remarque"]) == (False, False, None, "")
+    assert imp["filament_total_g"] == sum(x["filament_g"] for x in d["plaques"]) > 0
+    assert len(d["fichiers"]) == 12 and d["fichiers"][0]["nom"] == "CH1_Plaque_1.stl"
+    for f in d["fichiers"]:                                           # les liens du détail fonctionnent
+        assert client.get(f["url"]).status_code == 200
+    assert client.get(p["url"]).status_code == 200
+
+
+def test_detail_nom_d_imprimante_des_reglages(faux_stl):
+    creer_cours()
+    generer(reglages={**REG_270, "application": {"nom_imprimante": "Imprimante de l’école"}})
+    assert detail()["impression"]["nom_imprimante"] == "Imprimante de l’école"
+
+
+def test_detail_d_une_generation_partielle(faux_stl):
+    creer_cours()
+    generer(chapitre="1", selection="2-3")
+    d = detail()
+    assert d["nb_plaques"] == 2 and [p["numero"] for p in d["plaques"]] == [2, 3]
+    assert d["duree_totale_min"] == 540
+    suivre("1", 2, {"imprimee": True})
+    suivre("1", 3, {"imprimee": True})
+    assert detail()["statut"] == "imprime"                            # sur les plaques générées
+    verifier_erreur(suivre("1", 1, {"imprimee": True}), 404, "PLAQUE_INTROUVABLE", "numero")
+
+
+def test_detail_chapitre_introuvable_ou_jamais_genere():
+    message = "Chapitre 9 introuvable. Importez d’abord le cours."
+    verifier_erreur(client.get("/api/chapitres/9"), 404, "CHAPITRE_INTROUVABLE", "chapitre", message)
+    creer_cours()
+    verifier_erreur(client.get("/api/chapitres/1"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+
+
+def test_detail_d_un_chapitre_genere_avant_les_chiffres_enregistres(faux_stl, donnees):
+    chapitre_genere()
+    a = atelier(donnees)
+    del a["chapitres"]["1"]["plaques_chiffres"]                       # ancienne version d'atelier.json
+    main.ecrire_atelier(a)
+    p = detail()["plaques"][0]
+    assert p["duree_estimee_min"] == 270 and p["filament_g"] > 0
+
+
+# ---------------------------------------------------------------- 4.19 suivi
+def test_cocher_une_plaque_et_statut_du_chapitre(faux_stl):
+    chapitre_genere()
+    r = suivre("1", 1, {"imprimee": True, "lue": True, "duree_reelle_min": 264, "remarque": "Points lisibles"})
+    assert r.status_code == 200
+    assert r.json() == detail()["plaques"][0]
+    assert (r.json()["imprimee"], r.json()["lue"], r.json()["duree_reelle_min"], r.json()["remarque"]) == \
+        (True, True, 264, "Points lisibles")
+    d = detail()
+    assert (d["statut"], d["plaques_imprimees"]) == ("en_impression", 1)
+    assert [c["statut"] for c in liste()["chapitres"]] == ["en_impression"]
+    suivre("1", 2, {"imprimee": True})
+    assert detail()["statut"] == "en_impression"
+    suivre("1", 3, {"imprimee": True})
+    d = detail()
+    assert (d["statut"], d["plaques_imprimees"]) == ("imprime", 3)
+    suivre("1", 3, {"imprimee": False})                               # on décoche : retour en arrière
+    assert detail()["statut"] == "en_impression"
+    suivre("1", 1, {"imprimee": False}); suivre("1", 2, {"imprimee": False})
+    assert detail()["statut"] == "genere"
+
+
+def test_suivi_seuls_les_champs_envoyes_changent(faux_stl):
+    chapitre_genere()
+    suivre("1", 2, {"lue": True, "remarque": "  à revoir  "})
+    p = detail()["plaques"][1]
+    assert (p["imprimee"], p["lue"], p["remarque"], p["duree_reelle_min"]) == (False, True, "à revoir", None)
+    suivre("1", 2, {"duree_reelle_min": 12.6})
+    assert detail()["plaques"][1]["duree_reelle_min"] == 13 and detail()["plaques"][1]["remarque"] == "à revoir"
+    suivre("1", 2, {"duree_reelle_min": None, "remarque": None, "inconnu": 1})   # null efface, champ inconnu ignoré
+    p = detail()["plaques"][1]
+    assert (p["duree_reelle_min"], p["remarque"], p["lue"]) == (None, "", True)
+    assert suivre("1", 2, {}).json() == p                                       # rien à changer : la ligne telle quelle
+    assert [x["remarque"] for x in detail()["plaques"]] == ["", "", ""]         # les autres plaques : intactes
+
+
+def test_suivi_est_enregistre_dans_atelier_json(faux_stl, donnees):
+    chapitre_genere()
+    suivre("1", 1, {"imprimee": True, "remarque": "ok"})
+    chap = atelier(donnees)["chapitres"]["1"]
+    assert chap["suivi"]["1"]["imprimee"] is True and chap["statut"] == "en_impression"
+
+
+def test_regenerer_remet_le_suivi_a_zero(faux_stl):
+    chapitre_genere()
+    suivre("1", 1, {"imprimee": True, "remarque": "ok"})
+    generer(chapitre="1")
+    d = detail()
+    assert (d["statut"], d["plaques_imprimees"], d["plaques"][0]["remarque"]) == ("genere", 0, "")
+
+
+@pytest.mark.parametrize("corps, champ", [
+    ({"imprimee": "oui"}, "imprimee"), ({"imprimee": 1}, "imprimee"), ({"lue": None}, "lue"),
+    ({"duree_reelle_min": -5}, "duree_reelle_min"), ({"duree_reelle_min": "abc"}, "duree_reelle_min"),
+    ({"duree_reelle_min": True}, "duree_reelle_min"), ({"duree_reelle_min": 1e9}, "duree_reelle_min"),
+    ({"remarque": 12}, "remarque"), ({"remarque": "x" * 501}, "remarque"),
+])
+def test_suivi_valeurs_invalides(corps, champ, faux_stl):
+    chapitre_genere()
+    verifier_erreur(suivre("1", 1, corps), 400, "REGLAGE_INVALIDE", champ)
+    assert detail()["plaques"][0]["imprimee"] is False                # rien n'a été enregistré
+
+
+def test_suivi_corps_absent_ou_pas_un_objet(faux_stl):
+    chapitre_genere()
+    verifier_erreur(client.patch("/api/chapitres/1/suivi/1"), 400, "REGLAGE_INVALIDE", None)
+
+
+def test_suivi_erreurs_404(faux_stl):
+    verifier_erreur(suivre("9", 1, {"lue": True}), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    creer_cours()
+    verifier_erreur(suivre("1", 1, {"lue": True}), 404, "CHAPITRE_INTROUVABLE", "chapitre")   # pas généré
+    generer(chapitre="1")
+    for numero in ("0", "4", "99", "abc", "-1", "1.5"):
+        verifier_erreur(suivre("1", numero, {"lue": True}), 404, "PLAQUE_INTROUVABLE", "numero",
+                        f"La plaque {numero} n’existe pas.")
+
+
+# ---------------------------------------------------------------- 4.17 suppression
+def test_supprimer_un_chapitre_et_ses_fichiers(faux_stl, donnees):
+    chapitre_genere()
+    chapitre_genere("# Autre\n\nUn texte.", chapitre="2")
+    assert client.get("/api/etat").json()["dernier_dossier"] == "plaques_CH2"
+    r = client.delete("/api/chapitres/1")
+    assert r.status_code == 200 and r.json() == {"ok": True, "message": "Chapitre 1 et ses fichiers supprimés."}
+    assert noms(donnees) == ["atelier.json", "cours", "plaques_CH2"]
+    assert noms(donnees / "cours") == ["2.txt"]                       # la copie du document part avec le chapitre
+    assert sorted(atelier(donnees)["chapitres"]) == ["2"]
+    assert [c["chapitre"] for c in liste()["chapitres"]] == ["2"]
+    verifier_erreur(client.get("/api/chapitres/1"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    verifier_erreur(client.get("/api/fichiers/1/CH1_Plaque_1.stl"), 404, "FICHIER_INTROUVABLE", None)
+    verifier_erreur(client.get("/api/chapitres/1/zip"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    assert client.get("/api/etat").json()["dernier_dossier"] == "plaques_CH2"     # celui du chapitre 2 : conservé
+    client.delete("/api/chapitres/2")
+    assert client.get("/api/etat").json()["dernier_dossier"] is None
+    assert client.get("/api/etat").json()["premier_lancement"] is True
+    assert noms(donnees) == ["atelier.json", "cours"]
+
+
+def test_supprimer_un_chapitre_seulement_importe(donnees):
+    creer_cours()
+    assert client.delete("/api/chapitres/1").status_code == 200
+    assert noms(donnees / "cours") == [] and atelier(donnees)["chapitres"] == {}
+
+
+def test_supprimer_un_dossier_de_sortie_personnalise(faux_stl, tmp_path, donnees):
+    creer_cours(PETIT_COURS)
+    sortie = tmp_path / "ailleurs"
+    generer(reglages={**REG_270, "application": {"dossier_sortie": str(sortie)}})
+    (sortie / "autre_fichier.txt").write_text("à garder")
+    client.delete("/api/chapitres/1")
+    assert noms(sortie) == ["autre_fichier.txt"]                      # seul plaques_CH1 est supprimé
+
+
+def test_supprimer_ne_touche_pas_un_dossier_qui_n_est_pas_plaques_chn(faux_stl, donnees, tmp_path):
+    chapitre_genere()
+    precieux = tmp_path / "mes_documents"
+    precieux.mkdir()
+    (precieux / "important.txt").write_text("x")
+    a = atelier(donnees)
+    a["chapitres"]["1"]["dossier_chemin"] = str(precieux)             # atelier.json modifié à la main
+    main.ecrire_atelier(a)
+    assert client.delete("/api/chapitres/1").status_code == 200
+    assert (precieux / "important.txt").is_file()
+
+
+def test_supprimer_chapitre_introuvable():
+    verifier_erreur(client.delete("/api/chapitres/9"), 404, "CHAPITRE_INTROUVABLE", "chapitre",
+                    "Chapitre 9 introuvable. Importez d’abord le cours.")
+
+
+def test_supprimer_pendant_la_generation_du_chapitre(controle, donnees):
+    creer_cours()
+    creer_cours("# Autre\n\nUn texte.", chapitre="2")
+    controle.tout_ouvrir()
+    chapitre_genere("# Deux\n\nUn texte.", chapitre="2")
+    controle.fermer()
+    tid = lancer(chapitre="1").json()["tache_id"]
+    controle.attendre_plaque()
+    verifier_erreur(client.delete("/api/chapitres/1"), 409, "GENERATION_EN_COURS", None)
+    assert client.delete("/api/chapitres/2").status_code == 200       # un autre chapitre : possible
+    fil, _ = annuler_en_arriere_plan(tid)
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+    assert client.delete("/api/chapitres/1").status_code == 200       # la génération est finie : possible
+
+
+def test_suppression_impossible_le_chapitre_reste(faux_stl, monkeypatch, donnees):
+    chapitre_genere()
+
+    def refuse(*a, **k):
+        raise PermissionError("fichier ouvert")
+    with monkeypatch.context() as m:
+        m.setattr(main.shutil, "rmtree", refuse)
+        verifier_erreur(client.delete("/api/chapitres/1"), 500, "DOSSIER_INACCESSIBLE", None,
+                        "Impossible de supprimer le dossier du chapitre. Fermez-le dans l’explorateur puis réessayez.")
+    assert detail()["chapitre"] == "1"                                # rien n'est perdu
+
+
+# ---------------------------------------------------------------- 4.18 ouvrir le dossier
+def test_ouvrir_le_dossier(faux_stl, explorateur, donnees):
+    chapitre_genere()
+    r = client.post("/api/chapitres/1/ouvrir-dossier")
+    assert r.status_code == 200 and r.json() == {"ok": True, "dossier": "plaques_CH1"}
+    assert explorateur == [donnees / "plaques_CH1"]
+
+
+def test_ouvrir_le_dossier_erreurs(faux_stl, explorateur, monkeypatch):
+    verifier_erreur(client.post("/api/chapitres/9/ouvrir-dossier"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    creer_cours()
+    verifier_erreur(client.post("/api/chapitres/1/ouvrir-dossier"), 404, "CHAPITRE_INTROUVABLE", "chapitre")
+    generer(chapitre="1")
+
+    def impossible(chemin):
+        raise OSError("pas d'explorateur")
+    monkeypatch.setattr(main, "ouvrir_dans_explorateur", impossible)
+    verifier_erreur(client.post("/api/chapitres/1/ouvrir-dossier"), 500, "DOSSIER_INACCESSIBLE", None,
+                    "Impossible d’ouvrir le dossier. Vérifiez qu’il existe encore.")
+    assert explorateur == []
+
+
+# ---------------------------------------------------------------- 4.23 calibrage
+def calibrer(**corps):
+    return client.post("/api/calibrage", json=corps)
+
+
+def test_calibrage_reel_et_stl_valide(donnees):
+    import trimesh
+    r = calibrer(epaisseur=3, kit=False)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert set(d) == {"dimensions", "duree_estimee_min", "hauteur_couche", "premiere_couche", "bandes",
+                      "fichiers", "consigne"}
+    assert d["dimensions"] == {"largeur": 90, "hauteur": 50, "epaisseur": 3}
+    assert 30 <= d["duree_estimee_min"] <= 120                         # « environ 1 h » (kit d'impression)
+    assert (d["hauteur_couche"], d["premiere_couche"]) == ("0,10 mm", "0,20 mm")
+    assert d["bandes"] == [
+        {"bande": 1, "nom": "Points fins", "diametre_point": 1.4, "hauteur_point": 0.6},
+        {"bande": 2, "nom": "Standard", "diametre_point": 1.6, "hauteur_point": 0.8},
+        {"bande": 3, "nom": "Points larges", "diametre_point": 1.8, "hauteur_point": 0.9}]
+    assert d["fichiers"] == [{"nom": "CALIBRAGE.stl", "type": "stl", "url": "/api/fichiers/calibrage/CALIBRAGE.stl"},
+                             {"nom": "CALIBRAGE.svg", "type": "svg", "url": "/api/fichiers/calibrage/CALIBRAGE.svg"}]
+    assert d["consigne"] == "Touchez les 3 bandes et choisissez la plus lisible."
+    assert noms(donnees / "calibrage") == ["CALIBRAGE.stl", "CALIBRAGE.svg"]    # pas de dossier de travail
+
+    stl = client.get(d["fichiers"][0]["url"])
+    assert stl.status_code == 200 and stl.headers["content-type"].startswith("model/stl")
+    maillage = trimesh.load(io.BytesIO(stl.content), file_type="stl")
+    assert maillage.is_watertight and maillage.is_winding_consistent and maillage.volume > 0
+    assert [round(x, 2) for x in maillage.extents[:2]] == [90.0, 50.0]
+    assert 3.8 <= maillage.extents[2] <= 4.2                          # 3 mm + points de la bande 3 (0,9) et chiffres
+    svg = client.get(d["fichiers"][1]["url"])
+    assert svg.status_code == 200 and svg.headers["content-type"].startswith("image/svg+xml")
+    assert svg.text.count("<circle ") > 30 and "<polygon" in svg.text
+
+
+def test_calibrage_epaisseur_et_valeurs_par_defaut(donnees):
+    assert calibrer(epaisseur=4).json()["dimensions"]["epaisseur"] == 4
+    assert calibrer(epaisseur="2,5").json()["dimensions"]["epaisseur"] == 2.5
+    assert client.post("/api/calibrage").json()["dimensions"]["epaisseur"] == 3          # sans corps : défaut
+    client.put("/api/reglages", json={**REG_270, "epaisseur": 3.5})
+    assert calibrer().json()["dimensions"]["epaisseur"] == 3.5                           # épaisseur par défaut
+    assert calibrer(epaisseur=None).json()["dimensions"]["epaisseur"] == 3.5
+
+
+def test_calibrage_la_duree_suit_l_epaisseur_et_le_debit(donnees):
+    minces = calibrer(epaisseur=2).json()["duree_estimee_min"]
+    epais = calibrer(epaisseur=8).json()["duree_estimee_min"]
+    assert minces < epais
+    client.put("/api/reglages", json={**REG_270, "debit": 1})
+    assert calibrer(epaisseur=3).json()["duree_estimee_min"] > epais    # débit très faible : bien plus long
+
+
+def test_calibrage_remplace_les_fichiers_precedents(donnees):
+    calibrer(epaisseur=2)
+    avant = (donnees / "calibrage" / "CALIBRAGE.stl").read_bytes()
+    calibrer(epaisseur=5)
+    assert (donnees / "calibrage" / "CALIBRAGE.stl").read_bytes() != avant
+    assert noms(donnees / "calibrage") == ["CALIBRAGE.stl", "CALIBRAGE.svg"]
+
+
+def test_calibrage_kit_accepte_mais_sans_effet(donnees):
+    assert calibrer(kit=True).json()["fichiers"] == calibrer(kit=False).json()["fichiers"]
+    assert noms(donnees / "calibrage") == ["CALIBRAGE.stl", "CALIBRAGE.svg"]
+
+
+@pytest.mark.parametrize("corps, champ", [
+    ({"epaisseur": 0}, "epaisseur"), ({"epaisseur": -3}, "epaisseur"), ({"epaisseur": 11}, "epaisseur"),
+    ({"epaisseur": "abc"}, "epaisseur"), ({"epaisseur": True}, "epaisseur"), ({"epaisseur": "nan"}, "epaisseur"),
+    ({"epaisseur": [3]}, "epaisseur"), ({"kit": "oui"}, "kit"), ({"kit": 1}, "kit"),
+])
+def test_calibrage_valeurs_invalides(corps, champ, donnees):
+    verifier_erreur(calibrer(**corps), 400, "REGLAGE_INVALIDE", champ)
+    assert not (donnees / "calibrage").exists()                       # rien n'a été écrit
+
+
+def test_calibrage_echec_du_moteur(monkeypatch, donnees):
+    def casse(*a, **k):
+        raise RuntimeError("manifold a échoué")
+    monkeypatch.setattr(main.bp, "calibration_mesh", casse)
+    verifier_erreur(calibrer(), 500, "CALIBRAGE_ECHOUE", None, "Impossible de créer la plaque de calibrage. Réessayez.")
+    assert noms(donnees / "calibrage") == []                          # ni fichier partiel ni dossier de travail
+
+
+def test_calibrage_dossier_inaccessible(donnees):
+    donnees.mkdir(parents=True, exist_ok=True)
+    (donnees / "calibrage").write_text("je suis un fichier, pas un dossier")
+    verifier_erreur(calibrer(), 500, "DOSSIER_INACCESSIBLE", None,
+                    "Impossible d’écrire dans le dossier de sortie. Choisissez un autre dossier.")
+
+
+def test_calibrage_pendant_une_generation(controle):
+    creer_cours()
+    tid = lancer().json()["tache_id"]
+    controle.attendre_plaque()
+    assert calibrer().status_code == 200                              # ne dépend pas du moteur occupé
+    fil, _ = annuler_en_arriere_plan(tid)
+    controle.tout_ouvrir()
+    fil.join(timeout=30)
+
+
+# ---------------------------------------------------------------- 4.24 appliquer
+@pytest.mark.parametrize("bande, diametre, hauteur", [(1, 1.4, 0.6), (2, 1.6, 0.8), (3, 1.8, 0.9)])
+def test_appliquer_une_bande(bande, diametre, hauteur, donnees):
+    client.put("/api/reglages", json={**REG_270, "materiau": "PETG"})
+    r = client.post("/api/calibrage/appliquer", json={"bande": bande})
+    assert r.status_code == 200
+    assert (r.json()["diametre_point"], r.json()["hauteur_point"]) == (diametre, hauteur)
+    assert r.json() == client.get("/api/reglages").json()              # ce sont bien les réglages enregistrés
+    assert r.json()["materiau"] == "PETG" and r.json()["minutes_par_plaque"] == 270    # le reste ne bouge pas
+    ini = client.get("/api/reglages/ini").text
+    assert f"diametre_point = {diametre:g}" in ini and f"hauteur_point = {hauteur:g}" in ini
+
+
+def test_appliquer_une_bande_envoyee_en_texte(donnees):
+    assert client.post("/api/calibrage/appliquer", json={"bande": "3"}).json()["diametre_point"] == 1.8
+
+
+def test_appliquer_une_bande_sert_aux_generations_suivantes(faux_stl, donnees):
+    client.post("/api/calibrage/appliquer", json={"bande": 3})
+    creer_cours(PETIT_COURS)
+    d = generer(reglages=None)                                         # sans réglages : ceux par défaut
+    assert d["etat"] == "termine"
+    assert detail()["reglages"]["diametre_point"] == 1.8
+
+
+@pytest.mark.parametrize("corps", [{"bande": 0}, {"bande": 4}, {"bande": -1}, {"bande": "x"}, {"bande": 2.5},
+                                   {"bande": True}, {"bande": None}, {"bande": [2]}, {}, {"autre": 1}])
+def test_appliquer_une_bande_invalide(corps, donnees):
+    verifier_erreur(client.post("/api/calibrage/appliquer", json=corps), 400, "BANDE_INVALIDE", "bande",
+                    "Choisissez la bande 1, 2 ou 3.")
+    assert client.get("/api/reglages").json()["diametre_point"] == 1.6      # inchangé
+
+
+def test_appliquer_sans_corps(donnees):
+    verifier_erreur(client.post("/api/calibrage/appliquer"), 400, "BANDE_INVALIDE", "bande")
+
+
+# ---------------------------------------------------------------- corps JSON invalide : 400 au format du contrat
+ROUTES_JSON = [("post", "/api/generer"), ("post", "/api/simulation"), ("post", "/api/apercu"),
+               ("post", "/api/reglages/verifier"), ("put", "/api/reglages"), ("post", "/api/calibrage"),
+               ("post", "/api/calibrage/appliquer"), ("patch", "/api/chapitres/1/suivi/1")]
+
+
+@pytest.mark.parametrize("methode, url", ROUTES_JSON)
+@pytest.mark.parametrize("contenu", ["[1, 2]", '"texte"', "42", "{cassé"])
+def test_corps_json_invalide_donne_un_400_du_contrat(methode, url, contenu):
+    r = getattr(client, methode)(url, content=contenu, headers={"Content-Type": "application/json"})
+    verifier_erreur(r, 400, "REGLAGE_INVALIDE", None, "Envoyez la requête au format JSON (un objet).")

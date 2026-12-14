@@ -16,11 +16,13 @@ import threading
 import uuid
 from configparser import ConfigParser, Error as ConfigError
 from dataclasses import fields, replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import braille_plates as bp
@@ -38,6 +40,14 @@ def erreur(status, code, message, champ=None):
     """Lève l'erreur au format du contrat : {"detail": {"code", "message", "champ"}}."""
     raise HTTPException(status_code=status,
                         detail={"code": code, "message": message, "champ": champ})
+
+
+@app.exception_handler(RequestValidationError)
+async def requete_invalide(request, exc):
+    """Corps JSON absent de forme (liste, texte, JSON cassé) : même format que les autres erreurs, en 400.
+    Sans ça FastAPI répondrait 422 avec son propre format."""
+    return JSONResponse(status_code=400, content={"detail": {
+        "code": "REGLAGE_INVALIDE", "message": "Envoyez la requête au format JSON (un objet).", "champ": None}})
 
 
 def dossier_donnees() -> Path:
@@ -895,6 +905,8 @@ def lister_fichiers(numero, dossier: Path) -> list:
 
 def publier_generation(t, reglages):
     """Le dossier de travail devient plaques_CHn (l'ancien est remplacé) et le chapitre est mis à jour."""
+    lay = mise_en_page_et_layout(reglages[0])[1]
+    chiffres = {str(n): calculer_chiffres(reglages[0], lay, t.faites.get(n, 0)) for n in t.numeros}
     with VERROU_ATELIER:
         if t.final.exists():
             shutil.rmtree(t.final)
@@ -905,7 +917,10 @@ def publier_generation(t, reglages):
             fiche.update({"statut": "genere", "nb_plaques": t.total, "plaques_generees": t.numeros,
                           "dossier": t.dossier, "dossier_chemin": str(t.final),
                           "date_generation": date.today().isoformat(),
-                          "reglages": reglages_json(*reglages)})
+                          "genere_a": datetime.now().isoformat(),
+                          "reglages": reglages_json(*reglages),
+                          "plaques_chiffres": chiffres,
+                          "suivi": {}})                 # nouvelles plaques : le suivi repart de zéro
         atelier["dernier_dossier"] = t.dossier
         ecrire_atelier(atelier)
     return lister_fichiers(t.chapitre, t.final)
@@ -1119,6 +1134,306 @@ def fiche_impression(numero: str):
     if not fiche.is_file():
         erreur(404, "FICHIER_INTROUVABLE", "Fichier introuvable.")
     return HTMLResponse(fiche_en_html(fiche.read_text(encoding="utf-8")))
+
+
+# ======================================================================
+# 4.15 à 4.19  Chapitres : liste, détail, suppression, dossier, suivi d'impression
+# ======================================================================
+SUIVI_VIDE = {"imprimee": False, "lue": False, "duree_reelle_min": None, "remarque": ""}
+REMARQUE_MAX = 500
+IMPRESSION_COUCHE = "0,12 mm (calibrage : 0,10 mm)"       # conseils du moteur (fiche d'impression)
+IMPRESSION_REMPLISSAGE = "15–20 %"
+MSG_DOSSIER_OUVERTURE = "Impossible d’ouvrir le dossier. Vérifiez qu’il existe encore."
+MSG_DOSSIER_SUPPRESSION = "Impossible de supprimer le dossier du chapitre. Fermez-le dans l’explorateur puis réessayez."
+
+
+def chapitre_introuvable(numero):
+    erreur(404, "CHAPITRE_INTROUVABLE", f"Chapitre {numero} introuvable. Importez d’abord le cours.", "chapitre")
+
+
+def fiche_generee(numero) -> dict:
+    """Fiche atelier.json d'un chapitre dont les plaquettes sont générées et dont le dossier existe encore."""
+    fiche = lire_atelier()["chapitres"].get(numero)
+    if not fiche or not fiche.get("plaques_generees") or dossier_genere(numero) is None:
+        chapitre_introuvable(numero)
+    return fiche
+
+
+def statut_chapitre(fiche) -> str:
+    """§ 2.4 : se calcule sur les plaques générées."""
+    generees = fiche.get("plaques_generees") or []
+    if not generees:
+        return "importe"
+    suivi = fiche.get("suivi") or {}
+    imprimees = sum(1 for n in generees if suivi.get(str(n), {}).get("imprimee"))
+    if imprimees == 0:
+        return "genere"
+    return "imprime" if imprimees == len(generees) else "en_impression"
+
+
+def calculer_chiffres(cfg, lay, points) -> dict:
+    """Durée, masse et coût d'une plaque : les calculs de generate() (voir /api/simulation)."""
+    grammes = arrondi(bp.plate_grams(cfg, lay, points))
+    return {"points": points, "duree_min": arrondi(bp.minutes_per_plate(cfg, lay, points)),
+            "filament_g": grammes, "cout_fcfa": arrondi(bp.plate_cost(cfg, grammes))}
+
+
+def reglages_du_chapitre(fiche):
+    """(Config, MiseEnPage, Layout) des réglages enregistrés à la génération."""
+    cfg = lire_corps_reglages(fiche.get("reglages") or {})[0]
+    mep, lay = mise_en_page_et_layout(cfg)
+    return cfg, mep, lay
+
+
+def chiffres_plaque(fiche, numero) -> dict:
+    enregistres = (fiche.get("plaques_chiffres") or {}).get(str(numero))
+    if enregistres:
+        return enregistres
+    cfg, _, lay = reglages_du_chapitre(fiche)       # chapitre généré avant l'enregistrement des chiffres
+    return calculer_chiffres(cfg, lay, 0) if lay else {"points": 0, "duree_min": 0, "filament_g": 0, "cout_fcfa": 0}
+
+
+def resume_chapitre(numero, fiche) -> dict:
+    generees = fiche["plaques_generees"]
+    chiffres = [chiffres_plaque(fiche, n) for n in generees]
+    suivi = fiche.get("suivi") or {}
+    return {
+        "chapitre": numero, "titre": fiche["titre"], "fichier_source": fiche["fichier_source"],
+        "date": fiche.get("date_generation") or fiche["date"],
+        "nb_plaques": len(generees),
+        "duree_totale_min": sum(c["duree_min"] for c in chiffres),
+        "cout_total_fcfa": sum(c["cout_fcfa"] for c in chiffres),
+        "statut": statut_chapitre(fiche),
+        "plaques_imprimees": sum(1 for n in generees if suivi.get(str(n), {}).get("imprimee")),
+        "dossier": fiche["dossier"],
+    }
+
+
+def ligne_plaque(numero, fiche, n) -> dict:
+    nom = f"CH{numero}_Plaque_{n}.stl"
+    c = chiffres_plaque(fiche, n)
+    s = {**SUIVI_VIDE, **(fiche.get("suivi") or {}).get(str(n), {})}
+    return {"numero": n, "fichier": nom, "url": f"/api/fichiers/{numero}/{nom}",
+            "duree_estimee_min": c["duree_min"], "filament_g": c["filament_g"], "cout_fcfa": c["cout_fcfa"],
+            "imprimee": s["imprimee"], "lue": s["lue"],
+            "duree_reelle_min": s["duree_reelle_min"], "remarque": s["remarque"]}
+
+
+@app.get("/api/chapitres")
+def liste_chapitres(recherche: str | None = None, statut: str | None = None):
+    q = (recherche or "").strip().lower()
+    trouves = []
+    for numero, fiche in lire_atelier()["chapitres"].items():
+        if not fiche.get("plaques_generees") or dossier_genere(numero) is None:
+            continue                                # seulement importés : pas dans la liste (§ 4.15)
+        r = resume_chapitre(numero, fiche)
+        if q and q not in r["titre"].lower() and q not in numero.lower():
+            continue
+        if statut and r["statut"] != statut:
+            continue
+        trouves.append((r["date"], fiche.get("genere_a", ""), r))
+    trouves.sort(key=lambda t: t[:2], reverse=True)           # du plus récent au plus ancien
+    return {"total": len(trouves), "chapitres": [t[2] for t in trouves]}
+
+
+@app.get("/api/chapitres/{numero}")
+def un_chapitre(numero: str):
+    fiche = fiche_generee(numero)
+    cfg, mep, _ = reglages_du_chapitre(fiche)
+    generees = fiche["plaques_generees"]
+    plaques = [ligne_plaque(numero, fiche, n) for n in generees]
+    application = (fiche.get("reglages") or {}).get("application") or {}
+    buse, plateau = bp.MATERIAUX[cfg.materiau][0], bp.MATERIAUX[cfg.materiau][1]
+    return {
+        **resume_chapitre(numero, fiche),
+        "reglages": fiche.get("reglages"),
+        "impression": {
+            "nom_imprimante": application.get("nom_imprimante") or nom_imprimante(cfg.imprimante),
+            "plateau_x": mep["plateau"]["x"], "plateau_y": mep["plateau"]["y"],
+            "materiau": cfg.materiau, "temp_buse": typo(buse), "temp_plateau": typo(plateau),
+            "hauteur_couche": IMPRESSION_COUCHE, "remplissage": IMPRESSION_REMPLISSAGE,
+            "filament_total_g": sum(p["filament_g"] for p in plaques),
+        },
+        "plaques": plaques,
+        "fichiers": lister_fichiers(numero, dossier_genere(numero)),
+    }
+
+
+@app.delete("/api/chapitres/{numero}")
+def supprimer_chapitre(numero: str):
+    with VERROU_TACHES:                             # pas de suppression pendant la génération du chapitre
+        if any(t.chapitre == numero and t.etat == "en_cours" for t in TACHES.values()):
+            erreur(409, "GENERATION_EN_COURS", MSG_DEJA_EN_COURS)
+        with VERROU_ATELIER:
+            atelier = lire_atelier()
+            fiche = atelier["chapitres"].get(numero)
+            if fiche is None:
+                chapitre_introuvable(numero)
+            dossier = dossier_genere(numero)        # le dossier d'abord : s'il résiste, le chapitre reste
+            if dossier is not None and dossier.name == f"plaques_CH{numero}":
+                try:
+                    shutil.rmtree(dossier)
+                except OSError:
+                    erreur(500, "DOSSIER_INACCESSIBLE", MSG_DOSSIER_SUPPRESSION)
+            cours = dossier_donnees() / str(fiche.get("fichier_cours") or "")
+            if fiche.get("fichier_cours") and cours.parent == dossier_donnees() / "cours":
+                cours.unlink(missing_ok=True)       # la copie du document importé
+            del atelier["chapitres"][numero]
+            if atelier.get("dernier_dossier") == fiche.get("dossier"):
+                atelier["dernier_dossier"] = None
+            ecrire_atelier(atelier)
+    return {"ok": True, "message": f"Chapitre {numero} et ses fichiers supprimés."}
+
+
+def ouvrir_dans_explorateur(chemin: Path):
+    """os.startfile : le serveur tourne sur le même PC que l'utilisateur (Windows)."""
+    os.startfile(str(chemin))                       # type: ignore[attr-defined]
+
+
+@app.post("/api/chapitres/{numero}/ouvrir-dossier")
+def ouvrir_dossier(numero: str):
+    fiche = fiche_generee(numero)
+    try:
+        ouvrir_dans_explorateur(dossier_genere(numero))
+    except (OSError, AttributeError):               # AttributeError : pas de startfile hors Windows
+        erreur(500, "DOSSIER_INACCESSIBLE", MSG_DOSSIER_OUVERTURE)
+    return {"ok": True, "dossier": fiche["dossier"]}
+
+
+def lire_suivi(corps) -> dict:
+    """Champs modifiables d'une ligne de suivi ; ceux qui ne changent pas sont absents (§ 4.19)."""
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez les champs à modifier au format JSON.")
+    suivi = {}
+    for champ in ("imprimee", "lue"):
+        if champ in corps:
+            if not isinstance(corps[champ], bool):
+                erreur(400, "REGLAGE_INVALIDE", f"« {champ} » doit valoir true ou false.", champ)
+            suivi[champ] = corps[champ]
+    if "duree_reelle_min" in corps:
+        v = corps["duree_reelle_min"]
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))
+                              or not math.isfinite(v) or v < 0 or v > 100000):
+            erreur(400, "REGLAGE_INVALIDE", "La durée réelle doit être un nombre de minutes positif.", "duree_reelle_min")
+        suivi["duree_reelle_min"] = None if v is None else arrondi(v)
+    if "remarque" in corps:
+        v = corps["remarque"]
+        if v is None:
+            v = ""
+        if not isinstance(v, str) or len(v.strip()) > REMARQUE_MAX:
+            erreur(400, "REGLAGE_INVALIDE", f"La remarque doit être un texte de {REMARQUE_MAX} caractères au plus.", "remarque")
+        suivi["remarque"] = v.strip()
+    return suivi
+
+
+@app.patch("/api/chapitres/{numero}/suivi/{plaque}")
+def modifier_suivi(numero: str, plaque: str, corps: dict | None = Body(None)):
+    fiche_generee(numero)
+    modif = lire_suivi(corps)
+    with VERROU_ATELIER:
+        atelier = lire_atelier()
+        fiche = atelier["chapitres"].get(numero)
+        if not fiche or not fiche.get("plaques_generees"):
+            chapitre_introuvable(numero)
+        if not plaque.isdigit() or int(plaque) not in fiche["plaques_generees"]:
+            erreur(404, "PLAQUE_INTROUVABLE", f"La plaque {plaque} n’existe pas.", "numero")
+        n = int(plaque)
+        ligne = fiche.setdefault("suivi", {}).setdefault(str(n), dict(SUIVI_VIDE))
+        ligne.update(modif)
+        fiche["statut"] = statut_chapitre(fiche)
+        ecrire_atelier(atelier)
+    return ligne_plaque(numero, fiche, n)
+
+
+# ======================================================================
+# 4.23 et 4.24  Plaque de calibrage (F11)
+# ======================================================================
+BANDES_NOMS = ("Points fins", "Standard", "Points larges")
+CALIBRAGE_COUCHE, CALIBRAGE_PREMIERE = "0,10 mm", "0,20 mm"
+CALIBRAGE_CONSIGNE = "Touchez les 3 bandes et choisissez la plus lisible."
+MSG_BANDE = "Choisissez la bande 1, 2 ou 3."
+EPAISSEUR_CALIBRAGE = (1, 10)
+
+
+def lire_epaisseur(corps, defaut) -> float:
+    if "epaisseur" not in corps or corps["epaisseur"] is None:
+        return defaut
+    v = corps["epaisseur"]
+    try:
+        if isinstance(v, bool):
+            raise ValueError
+        v = float(str(v).replace(",", "."))
+    except ValueError:
+        v = math.nan
+    if not (EPAISSEUR_CALIBRAGE[0] <= v <= EPAISSEUR_CALIBRAGE[1]):
+        erreur(400, "REGLAGE_INVALIDE",
+               f"L’épaisseur doit être comprise entre {EPAISSEUR_CALIBRAGE[0]} et {EPAISSEUR_CALIBRAGE[1]} mm.", "epaisseur")
+    return v
+
+
+@app.post("/api/calibrage")
+def calibrage(corps: dict | None = Body(None)):
+    if corps is None:
+        corps = {}
+    if not isinstance(corps, dict):
+        erreur(400, "REGLAGE_INVALIDE", "Envoyez la requête au format JSON.")
+    if "kit" in corps and not isinstance(corps["kit"], bool):
+        erreur(400, "REGLAGE_INVALIDE", "L’option « kit » doit valoir true ou false.", "kit")
+    cfg = lire_reglages()[0]
+    epaisseur = lire_epaisseur(corps, cfg.epaisseur)
+    cfg = replace(cfg, epaisseur=epaisseur)
+
+    dossier = dossier_donnees() / "calibrage"
+    travail = None
+    try:
+        dossier.mkdir(parents=True, exist_ok=True)
+        travail = Path(tempfile.mkdtemp(prefix=".cal_", dir=dossier))
+        bp.calibration(travail, cfg, apercu=True, log=lambda *_: None)
+        for nom in ("CALIBRAGE.stl", "CALIBRAGE.svg"):
+            os.replace(travail / nom, dossier / nom)         # les anciens fichiers sont remplacés d'un coup
+    except OSError:
+        erreur(500, "DOSSIER_INACCESSIBLE", MSG_DOSSIER)
+    except Exception:
+        journal.exception("Échec de la plaque de calibrage")
+        erreur(500, "CALIBRAGE_ECHOUE", "Impossible de créer la plaque de calibrage. Réessayez.")
+    finally:
+        if travail is not None:
+            shutil.rmtree(travail, ignore_errors=True)
+
+    # Durée : même estimation que pour une plaque (volume / débit), sur la plaque 90 × 50 mm.
+    bandes, _ = bp.calibration_features(cfg)
+    points = sum(len(pts) for _, pts in bandes)
+    calc = replace(cfg, minutes_par_plaque=0, encoche=bp.CALIBRAGE_COIN)
+    forme = SimpleNamespace(W=bp.CALIBRAGE_W, H=bp.CALIBRAGE_H)
+    try:
+        minutes = arrondi(bp.minutes_per_plate(calc, forme, points))
+    except SystemExit:                                       # imprimante « perso » sans plateau
+        minutes = arrondi(bp.minutes_per_plate(replace(bp.Config(), epaisseur=epaisseur), forme, points))
+    return {
+        "dimensions": {"largeur": nombre(bp.CALIBRAGE_W), "hauteur": nombre(bp.CALIBRAGE_H),
+                       "epaisseur": nombre(epaisseur)},
+        "duree_estimee_min": minutes,
+        "hauteur_couche": CALIBRAGE_COUCHE, "premiere_couche": CALIBRAGE_PREMIERE,
+        "bandes": [{"bande": i, "nom": BANDES_NOMS[i - 1], "diametre_point": d, "hauteur_point": h}
+                   for i, (d, h) in enumerate(bp.CALIBRAGE_BANDES, 1)],
+        "fichiers": [{"nom": nom, "type": nom[-3:], "url": f"/api/fichiers/calibrage/{nom}"}
+                     for nom in ("CALIBRAGE.stl", "CALIBRAGE.svg")],
+        "consigne": CALIBRAGE_CONSIGNE,
+    }
+
+
+@app.post("/api/calibrage/appliquer")
+def appliquer_calibrage(corps: dict | None = Body(None)):
+    bande = corps.get("bande") if isinstance(corps, dict) else None
+    if isinstance(bande, str) and bande.strip().isdigit():
+        bande = int(bande)
+    if isinstance(bande, bool) or not isinstance(bande, int) or not 1 <= bande <= len(bp.CALIBRAGE_BANDES):
+        erreur(400, "BANDE_INVALIDE", MSG_BANDE, "bande")
+    diametre, hauteur = bp.CALIBRAGE_BANDES[bande - 1]
+    cfg, finitions, application = lire_reglages()
+    cfg = replace(cfg, diametre_point=diametre, hauteur_point=hauteur)
+    enregistrer_reglages(cfg, finitions, application)
+    return reglages_json(cfg, finitions, application)
 
 
 # En dernier : "/" sert frontend/index.html, et le reste du dossier (css, js, pages).

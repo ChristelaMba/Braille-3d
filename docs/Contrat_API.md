@@ -56,6 +56,8 @@ En cas d'erreur, le serveur renvoie un code HTTP ≥ 400 et ce corps (c'est le f
 - `message` : phrase en français, **à afficher telle quelle** (les textes viennent des maquettes).
 - `champ` : nom du champ concerné, ou `null`. Le front affiche le message **à côté de ce champ** (consigne d'accessibilité des maquettes).
 
+Un corps JSON qui n'est pas un objet (liste, texte, JSON cassé) donne `400 REGLAGE_INVALIDE` (« Envoyez la requête au format JSON (un objet). », `champ` `null`) sur tous les endpoints qui lisent un corps JSON, jamais le 422 interne de FastAPI.
+
 Côté front, `mock.js` transforme ça en exception :
 
 ```js
@@ -625,7 +627,9 @@ Exemple : `/api/chapitres?recherche=cycle&statut=imprime`
 
 - Triée de la plus récente à la plus ancienne. E1 « Derniers chapitres » affiche les 3 premiers.
 - `total: 0` sans filtre → E2-v « Aucun chapitre pour l’instant ». `total: 0` avec filtre → « Aucun chapitre ne correspond à la recherche. »
-- Les chapitres seulement importés (jamais générés) n'apparaissent pas.
+- Les chapitres seulement importés (jamais générés) n'apparaissent pas, ni ceux dont le dossier `plaques_CHn` a disparu.
+- `date` = date de la dernière génération. `nb_plaques` = nombre de plaques **générées** (après une génération partielle, par ex. `selection: "2-3"`, c'est 2). `duree_totale_min` et `cout_total_fcfa` additionnent les plaques générées, avec les réglages du chapitre.
+- `recherche` ignore les majuscules ; un `statut` inconnu ou `importe` donne `total: 0`.
 
 ### 4.16 `GET /api/chapitres/{n}` — un chapitre (E9, ouverture depuis E2)
 
@@ -663,20 +667,26 @@ Exemple : `/api/chapitres?recherche=cycle&statut=imprime`
 - E9 : en-tête avec `impression`, tableau avec `plaques`.
 - E2 « Régénérer » : le front ouvre E5 pré-rempli avec `reglages`, puis refait simulation → génération.
 - `reglages` est celui **du chapitre** (enregistré à la génération), pas forcément les réglages par défaut.
+- `plaques` contient les plaques **générées** (numéros de la sélection). Les chiffres par plaque (durée, grammes, FCFA) tiennent compte de son nombre de points réel.
+- `statut` se calcule sur ces plaques (§ 2.4). Régénérer le chapitre remet le suivi à zéro.
 
-**Erreur** : `404 CHAPITRE_INTROUVABLE`.
+**Erreur** : `404 CHAPITRE_INTROUVABLE` (inconnu **ou pas encore généré**).
 
 ### 4.17 `DELETE /api/chapitres/{n}`
 
-Supprime le chapitre **et son dossier** `plaques_CHn`. Le front demande d'abord « Supprimer le chapitre 1 et ses fichiers ? ».
+Supprime le chapitre, **son dossier** `plaques_CHn` et la copie du document importé. Le front demande d'abord « Supprimer le chapitre 1 et ses fichiers ? ». Un chapitre seulement importé peut aussi être supprimé.
 
-**Sortie 200** : `{ "ok": true, "message": "Chapitre 1 et ses fichiers supprimés." }` · **Erreur** : `404 CHAPITRE_INTROUVABLE`.
+**Sortie 200** : `{ "ok": true, "message": "Chapitre 1 et ses fichiers supprimés." }`
+
+**Erreurs** : `404 CHAPITRE_INTROUVABLE` ; `409 GENERATION_EN_COURS` (le chapitre est en cours de génération) ; `500 DOSSIER_INACCESSIBLE` (« Impossible de supprimer le dossier du chapitre. Fermez-le dans l’explorateur puis réessayez. » : dans ce cas rien n'est supprimé du chapitre).
 
 ### 4.18 `POST /api/chapitres/{n}/ouvrir-dossier`
 
 Ouvre le dossier `plaques_CHn` dans l'explorateur Windows (`os.startfile`). Ça marche parce que le serveur tourne sur le même PC.
 
-**Sortie 200** : `{ "ok": true, "dossier": "plaques_CH1" }` · **Erreur** : `404 CHAPITRE_INTROUVABLE`.
+**Sortie 200** : `{ "ok": true, "dossier": "plaques_CH1" }`
+
+**Erreurs** : `404 CHAPITRE_INTROUVABLE` (inconnu ou pas généré) ; `500 DOSSIER_INACCESSIBLE` (« Impossible d’ouvrir le dossier. Vérifiez qu’il existe encore. »).
 
 ### 4.19 `PATCH /api/chapitres/{n}/suivi/{numero}` — cocher une plaque (E9)
 
@@ -688,7 +698,9 @@ Ouvre le dossier `plaques_CHn` dans l'explorateur Windows (`os.startfile`). Ça 
 
 **Sortie 200** : la ligne de plaque mise à jour (même forme qu'un élément de `plaques` au § 4.16). Le statut du chapitre est recalculé (§ 2.4).
 
-**Erreurs** : `404 CHAPITRE_INTROUVABLE`, `404 PLAQUE_INTROUVABLE`.
+**Validation** : `imprimee` et `lue` sont des booléens ; `duree_reelle_min` un nombre de minutes ≥ 0 (arrondi à l'entier) ou `null` ; `remarque` un texte de 500 caractères au plus (`null` l'efface). Autre valeur : `400 REGLAGE_INVALIDE` avec `champ` = le champ fautif, et rien n'est enregistré. Les champs inconnus sont ignorés ; un corps `{}` renvoie la ligne telle quelle.
+
+**Erreurs** : `404 CHAPITRE_INTROUVABLE`, `404 PLAQUE_INTROUVABLE` (« La plaque 7 n’existe pas. », `champ` `numero` : `numero` doit être l'une des plaques générées), `400 REGLAGE_INVALIDE`.
 
 ### 4.20 `GET /api/chapitres/{n}/zip`
 
@@ -712,7 +724,7 @@ Pour la plaque de calibrage : `{n}` vaut `calibrage` (`/api/fichiers/calibrage/C
 
 ### 4.23 `POST /api/calibrage` — plaque de calibrage (E10)
 
-**Entrée** : `{ "epaisseur": 3, "kit": false }` (`kit` = case « Kit pour l’atelier » : ajoute les dossiers bande1, bande2, bande3).
+**Entrée** : `{ "epaisseur": 3, "kit": false }`. `epaisseur` : 1 à 10 mm (absente = épaisseur des réglages par défaut). `kit` = case « Kit pour l’atelier » : **acceptée mais sans effet pour l'instant**, car le moteur ne sait pas encore fabriquer les dossiers bande1, bande2, bande3 (le kit d'impression du projet est préparé à la main) ; la réponse ne contient donc que `CALIBRAGE.stl` et `CALIBRAGE.svg`.
 
 **Sortie 200**
 
@@ -735,9 +747,13 @@ Pour la plaque de calibrage : `{n}` vaut `calibrage` (`/api/fichiers/calibrage/C
 }
 ```
 
+Les fichiers sont écrits dans le dossier `calibrage/` du dossier de données (remplacés à chaque appel) et se téléchargent par § 4.22. `duree_estimee_min` utilise la même estimation que les plaques (volume / débit des réglages par défaut). Les deux hauteurs de couche sont des conseils fixes.
+
+**Erreurs** : `400 REGLAGE_INVALIDE` (`champ` = `epaisseur` ou `kit`), `500 DOSSIER_INACCESSIBLE`, `500 CALIBRAGE_ECHOUE` (« Impossible de créer la plaque de calibrage. Réessayez. »).
+
 ### 4.24 `POST /api/calibrage/appliquer` — « Appliquer par défaut » (E10)
 
-**Entrée** : `{ "bande": 2 }` · **Sortie 200** : les `Reglages` par défaut mis à jour (`diametre_point` et `hauteur_point` de la bande).
+**Entrée** : `{ "bande": 2 }` (1, 2 ou 3 ; le texte `"2"` est accepté) · **Sortie 200** : les `Reglages` par défaut mis à jour (`diametre_point` et `hauteur_point` de la bande), enregistrés dans `reglages_plaques.ini`. Les chapitres déjà générés gardent leurs réglages.
 
 « Régénérer le chapitre » (E10) : le front enchaîne vers E5 du chapitre choisi.
 
@@ -842,7 +858,7 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `IMPRIMANTE_INCONNUE` | 400 | réglages |
 | `MATERIAU_INCONNU` | 400 | réglages |
 | `PLATEAU_MANQUANT` | 400 | réglages (`perso` sans plateau) |
-| `REGLAGE_INVALIDE` | 400 | réglages, .ini (valeur illisible ou hors limites, fichier .ini sans sections) |
+| `REGLAGE_INVALIDE` | 400 | réglages, .ini (valeur illisible ou hors limites, fichier .ini sans sections), options de génération, suivi d’une plaque, calibrage |
 | `PLAQUE_HORS_PLATEAU` | 422 | réglages, simulation, aperçu, génération |
 | `PLAQUE_TROP_PETITE` | 422 | idem |
 | `SELECTION_INVALIDE` | 400 | simulation, génération |
@@ -852,7 +868,8 @@ sessionStorage.setItem("import", JSON.stringify(reponseImport));   // pour E4
 | `FICHIER_INTROUVABLE` | 404 | téléchargements |
 | `TACHE_INTROUVABLE` | 404 | génération |
 | `DOSSIER_INACCESSIBLE` | 500 | génération |
-| `GENERATION_EN_COURS` | 409 | génération (une seule à la fois) |
+| `GENERATION_EN_COURS` | 409 | génération (une seule à la fois), suppression d'un chapitre en cours de génération |
+| `CALIBRAGE_ECHOUE` | 500 | calibrage |
 | `GENERATION_ECHOUEE` | dans `erreur` (pas en HTTP) | avancement de la génération |
 | `BANDE_INVALIDE` | 400 | calibrage |
 | `ADRESSE_INVALIDE` | 400 | imprimante |
