@@ -33,7 +33,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import braille_plates as bp
 
 VERSION = "1.0"
-FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+if getattr(sys, "frozen", False):                  # .exe PyInstaller : frontend/ est copié dans son dossier interne
+    FRONTEND = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "frontend"
+else:
+    FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
 app = FastAPI(title="Braille 3D")
 
